@@ -7,10 +7,13 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
-import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HexFormat;
 import java.util.Optional;
 import java.util.function.BiConsumer;
 
@@ -106,7 +109,13 @@ final class BassLibrary {
         }
     }
 
-    AudioFormat decode(Path source, Path output, BiConsumer<Long, Long> progress) throws IOException {
+    record Decoded(AudioFormat format, String digest) {}
+
+    String fingerprint(Path source) throws IOException {
+        return decode(source, null, (done, total) -> {}).digest();
+    }
+
+    Decoded decode(Path source, Path output, BiConsumer<Long, Long> progress) throws IOException {
         try (var arena = Arena.ofConfined()) {
             MemorySegment name = arena.allocateFrom(source.toString(), StandardCharsets.UTF_16LE);
             int stream = (int) openFile.invokeExact(0, name, 0L, 0L,
@@ -119,8 +128,7 @@ final class BassLibrary {
                 if (format == null || format.frameBytes() != AudioFormat.FLOAT_FRAME_BYTES) {
                     throw new IOException("当前只支持可定位的本地立体声 PCM 音频");
                 }
-                writeDecoded(stream, format, output, arena, progress);
-                return format;
+                return new Decoded(format, readPcm(stream, format, output, arena, progress));
             } finally {
                 int result = (int) freeStream.invokeExact(stream);
                 if (result == 0) {
@@ -135,11 +143,15 @@ final class BassLibrary {
         }
     }
 
-    private void writeDecoded(int stream, AudioFormat format, Path output, Arena arena, BiConsumer<Long, Long> progress)
+    private String readPcm(int stream, AudioFormat format, Path output, Arena arena, BiConsumer<Long, Long> progress)
             throws Throwable {
+        // The fingerprint describes exactly the stereo float PCM consumed by the separator, including its timeline.
+        var digest = StemCache.sha256();
+        digest.update(ByteBuffer.allocate(2 * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(format.rate()).putInt(format.frames()).array());
         long size = (long) format.frames() * format.frameBytes();
         MemorySegment block = arena.allocate(256 * 1024, Float.BYTES);
-        try (var file = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+        try (var file = output == null ? null : FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             long done = 0;
             progress.accept(0L, size);
             while (done < size) {
@@ -150,13 +162,18 @@ final class BassLibrary {
                     throw new IOException("解码后的帧数与源音频不符");
                 }
                 var data = block.asSlice(0, bytes).asByteBuffer();
-                while (data.hasRemaining()) {
-                    file.write(data);
+                digest.update(data);
+                if (file != null) {
+                    data.rewind();
+                    while (data.hasRemaining()) {
+                        file.write(data);
+                    }
                 }
                 done += bytes;
                 progress.accept(done, size);
             }
         }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     long dspBytePosition(int channel) throws Throwable {

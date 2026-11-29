@@ -50,10 +50,13 @@ final class BassChecks {
             try {
                 var library = BassLibrary.resolveLoaded(bassPath);
                 Path pcm = workspace.resolve("decoded.f32");
-                AudioFormat decoded = library.decode(fixture, pcm, (completed, total) -> {});
-                require(decoded.rate() == 44100 && decoded.frames() == ProbeSignal.FRAME_COUNT
+                var decoded = library.decode(fixture, pcm, (completed, total) -> {});
+                require(decoded.format().rate() == 44100 && decoded.format().frames() == ProbeSignal.FRAME_COUNT
                         && Files.size(pcm) == ProbeSignal.FRAME_COUNT * 8L, "isolated decode lost frames");
-                var entry = fixtureCache(cache, fixture, workspace);
+                var identity = StemCache.Identity.read(fixture, library::fingerprint);
+                require(identity.digest().equals(decoded.digest()), "cache lookup and separation decoded different PCM");
+                var entry = fixtureCache(cache, workspace, identity);
+                metadataCacheChecks(library, fixture, workspace);
                 exercise(bass, mixer, library, fixture, cache, entry, arena, FLOAT, 8);
                 exercise(bass, mixer, library, fixture, cache, entry, arena, 0, 4);
                 exerciseLateCache(bass, mixer, fixture, workspace, arena);
@@ -65,10 +68,58 @@ final class BassChecks {
         } finally {
             WindowsRecycle.recycle(workspace);
         }
-        System.out.println("Native BASS verified: late cache on an already-open stream, float and PCM16 DSP, pause, seek recovery, loop and concurrent detach.");
+        System.out.println("Native BASS verified: metadata-safe caches, late cache on an already-open stream, float and PCM16 DSP, pause, seek recovery, loop and concurrent detach.");
     }
 
-    private static StemCache.Entry fixtureCache(StemCache cache, Path fixture, Path work) throws Exception {
+    private static void metadataCacheChecks(BassLibrary library, Path fixture, Path work) throws Exception {
+        Path source = Files.copy(fixture, work.resolve("tagged.wav"));
+        byte[] wave = Files.readAllBytes(fixture);
+        Path data = work.resolve("metadata-case");
+        try (var cache = new StemCache(data.resolve("cache"), WindowsRecycle::recycle)) {
+            var legacy = fixtureCache(cache, work, StemCache.Identity.readLegacy(source));
+            var identity = StemCache.Identity.read(source, library::fingerprint);
+            var upgraded = cache.lookup(identity, "Original song");
+            require(upgraded != null && !Files.exists(legacy.path()) && CacheFileName.parse(upgraded.path()).pcm(),
+                    "legacy JEMA cache was not rekeyed");
+            require(Files.isRegularFile(upgraded.path()), "rekeying lost the JEMA file");
+
+            byte[] title = "Edited title".getBytes(StandardCharsets.US_ASCII);
+            int fieldSize = title.length + 1;
+            int padding = fieldSize % 2;
+            var tagged = ByteBuffer.allocate(wave.length + 20 + fieldSize + padding).order(ByteOrder.LITTLE_ENDIAN);
+            tagged.put(wave);
+            tagged.put("LIST".getBytes(StandardCharsets.US_ASCII)).putInt(12 + fieldSize + padding);
+            tagged.put("INFOINAM".getBytes(StandardCharsets.US_ASCII)).putInt(fieldSize).put(title);
+            tagged.putInt(4, tagged.capacity() - 8);
+            Files.write(source, tagged.array());
+            var edited = identity.confirm(library::fingerprint);
+            require(!identity.current() && edited.current(), "tag edit did not refresh the file stamp");
+            require(cache.lookup(edited, "Edited title").path().equals(upgraded.path()),
+                    "editing the WAV title changed its cache path");
+
+            var track = new TrackMixSession.Track(source, "Edited title", "metadata-test");
+            try (var session = new TrackMixSession(data, () -> track)) {
+                session.start();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while ((session.status().selection() == null || session.status().selection().entry() == null)
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                require(session.status().selection() != null && session.status().selection().entry() != null,
+                        "opening the edited song did not attach its existing cache");
+            }
+
+            require(tagged.getInt(36) == 0x61746164, "unexpected WAV fixture layout");
+            tagged.putShort(44, (short) (tagged.getShort(44) + 1024));
+            Files.write(source, tagged.array());
+            var changed = StemCache.Identity.read(source, library::fingerprint);
+            require(!changed.digest().equals(edited.digest()) && cache.lookup(changed) == null,
+                    "changed audio samples reused the old cache");
+        }
+    }
+
+    private static StemCache.Entry fixtureCache(StemCache cache, Path work, StemCache.Identity identity)
+            throws Exception {
         Path raw = work.resolve("six.f32");
         int count = ProbeSignal.FRAME_COUNT;
         var samples = ByteBuffer.allocate(count * StemCache.BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN);
@@ -80,7 +131,7 @@ final class BassChecks {
             }
         }
         Files.write(raw, samples.array());
-        return cache.publish(StemCache.Identity.read(fixture), 44100, count, raw, work.resolve("decoded.f32"), work,
+        return cache.publish(identity, 44100, count, raw, work.resolve("decoded.f32"), work,
                 Long.MAX_VALUE, false);
     }
 
@@ -202,7 +253,7 @@ final class BassChecks {
                 awaitSession(session, false);
                 var selection = session.status().selection();
                 require(selection.entry() == null, "late-cache fixture unexpectedly started with stems");
-                var entry = fixtureCache(cache, fixture, work);
+                var entry = fixtureCache(cache, work, selection.identity());
                 session.cachePublished(selection.identity(), entry);
                 require(!session.status().ready(), "cache became ready on another track's source");
                 pull(read, output, pcm);

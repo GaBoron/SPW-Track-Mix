@@ -60,13 +60,35 @@ final class StemCache implements AutoCloseable {
         root = directory.toAbsolutePath().normalize();
     }
 
-    record Identity(Path path, Object fileKey, long length, FileTime modified, String digest) {
-        static Identity read(Path source) throws IOException {
+    @FunctionalInterface
+    interface Fingerprint {
+        String read(Path path) throws IOException;
+    }
+
+    record Identity(Path path, Object fileKey, long length, FileTime modified, boolean pcm, String digest) {
+        static Identity readLegacy(Path source) throws IOException {
+            return read(source, false, Identity::fileDigest);
+        }
+
+        static Identity read(Path source, Fingerprint fingerprint) throws IOException {
+            return read(source, true, fingerprint);
+        }
+
+        private static Identity read(Path source, boolean pcm, Fingerprint fingerprint) throws IOException {
             Path path = source.toAbsolutePath().normalize();
             BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class);
             if (!before.isRegularFile() || before.size() == 0) {
                 throw new IOException("本地音频文件不可读");
             }
+            var identity = new Identity(path, before.fileKey(), before.size(), before.lastModifiedTime(),
+                    pcm, fingerprint.read(path));
+            if (!identity.current()) {
+                throw new IOException("音频文件已变更");
+            }
+            return identity;
+        }
+
+        private static String fileDigest(Path path) throws IOException {
             var digest = sha256();
             try (var input = Files.newInputStream(path)) {
                 byte[] buffer = new byte[256 * 1024];
@@ -75,18 +97,22 @@ final class StemCache implements AutoCloseable {
                     digest.update(buffer, 0, size);
                 }
             }
-            var identity = new Identity(path, before.fileKey(), before.size(), before.lastModifiedTime(),
-                    HexFormat.of().formatHex(digest.digest()));
-            if (!identity.current()) {
-                throw new IOException("音频文件已变更");
-            }
-            return identity;
+            return HexFormat.of().formatHex(digest.digest());
         }
 
         boolean current() throws IOException {
             BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
             return attrs.isRegularFile() && attrs.size() == length && attrs.lastModifiedTime().equals(modified)
                     && java.util.Objects.equals(attrs.fileKey(), fileKey);
+        }
+
+        Identity confirm(Fingerprint fingerprint) throws IOException {
+            if (current()) return this;
+            if (pcm && fingerprint != null) {
+                var observed = read(path, fingerprint);
+                if (digest.equals(observed.digest)) return observed;
+            }
+            throw new IOException("音频文件已变更");
         }
     }
 
@@ -121,31 +147,80 @@ final class StemCache implements AutoCloseable {
         }
     }
 
-    synchronized Entry lookup(Identity id) throws IOException {
+    record Lookup(Entry entry, String legacyDigest) {}
+
+    Entry lookup(Identity id) throws IOException {
         return lookup(id, "");
     }
 
-    synchronized Entry lookup(Identity id, String title) throws IOException {
+    Entry lookup(Identity id, String title) throws IOException {
+        return lookupTrack(id, title).entry;
+    }
+
+    synchronized Lookup lookupTrack(Identity id, String title) throws IOException {
         IOException failure = null;
+        var files = entries();
+        String legacyDigest = null;
+        if (id.pcm && files.stream().map(CacheFileName::parse).anyMatch(name -> !name.pcm())
+                && files.stream().map(CacheFileName::parse).noneMatch(name -> matches(name, id) && !name.quick())) {
+            String fileDigest = Identity.readLegacy(id.path).digest;
+            if (!id.current()) throw new IOException("音频文件已变更");
+            if (upgradeLegacy(files, id, title, fileDigest)) files = entries();
+            if (files.stream().map(CacheFileName::parse).anyMatch(name -> !name.pcm() && name.digest().equals(fileDigest))) {
+                legacyDigest = fileDigest;
+            }
+        }
         // Prefer the standard result and use the most recent file if duplicates exist.
-        var candidates = entries().stream().filter(path -> {
-            var name = CacheFileName.parse(path);
-            return name.model().equals(CacheFileName.CURRENT_MODEL) && name.digest().equals(id.digest);
-        }).sorted(Comparator.comparing((Path path) -> CacheFileName.parse(path).quick())
+        var candidates = files.stream().filter(path -> matches(CacheFileName.parse(path), id))
+                .sorted(Comparator.comparing((Path path) -> CacheFileName.parse(path).quick())
                 .thenComparing(StemCache::lastUsed, Comparator.reverseOrder())).toList();
         for (Path candidate : candidates) {
             try {
                 Path path = nameCacheFile(candidate, title);
                 Entry entry = readJema(path);
                 Files.setLastModifiedTime(path, FileTime.from(Instant.now()));
-                return entry;
+                return new Lookup(entry, legacyDigest);
             } catch (IOException error) {
                 checkInterrupted();
                 if (failure == null) failure = error;
             }
         }
         if (failure != null) throw failure;
-        return null;
+        return new Lookup(null, legacyDigest);
+    }
+
+    private static boolean matches(CacheFileName name, Identity id) {
+        return name.model().equals(CacheFileName.CURRENT_MODEL) && name.pcm() == id.pcm && name.digest().equals(id.digest);
+    }
+
+    private static boolean upgradeLegacy(List<Path> files, Identity id, String title, String legacyDigest)
+            throws IOException {
+        // The old key proves which file produced the stems. A matching title alone would be ambiguous.
+        var legacy = files.stream().filter(file -> {
+            var name = CacheFileName.parse(file);
+            return !name.pcm() && name.model().equals(CacheFileName.CURRENT_MODEL) && name.digest().equals(legacyDigest);
+        }).sorted(Comparator.comparing(StemCache::lastUsed).reversed()).toList();
+        if (legacy.isEmpty()) return false;
+        var existing = new java.util.HashSet<Boolean>();
+        for (Path file : files) {
+            var name = CacheFileName.parse(file);
+            if (matches(name, id)) existing.add(name.quick());
+        }
+        boolean upgraded = false;
+        for (Path file : legacy) {
+            var name = CacheFileName.parse(file);
+            if (existing.contains(name.quick())) continue;
+            var replacement = new CacheFileName(null, name.model(), true, name.quick(), id.digest);
+            try {
+                Files.move(file, file.resolveSibling(replacement.forTitle(title.isBlank() ? name.title() : title)));
+                existing.add(name.quick());
+                upgraded = true;
+            } catch (FileAlreadyExistsException concurrent) {
+                // Another instance may have already upgraded this cache.
+                upgraded = true;
+            }
+        }
+        return upgraded;
     }
 
     Entry publish(Identity id, int rate, int frames, Path raw, Path original, Path staging, long limit, boolean quick)
@@ -160,13 +235,19 @@ final class StemCache implements AutoCloseable {
 
     Entry publish(Identity id, String title, int rate, int frames, Path raw, Path original, Path staging, long limit,
                   boolean quick, PythonEngine.Task task) throws IOException {
+        return publish(id, title, rate, frames, raw, original, staging, limit, quick, task, null);
+    }
+
+    Entry publish(Identity id, String title, int rate, int frames, Path raw, Path original, Path staging, long limit,
+                  boolean quick, PythonEngine.Task task, Fingerprint fingerprint) throws IOException {
+        id = id.confirm(fingerprint);
         long dataBytes = (long) frames * BYTES_PER_FRAME;
         if (frames <= 0 || rate < 8000 || rate > 384000 || Files.size(raw) != dataBytes || (original != null
-                && Files.size(original) != (long) frames * AudioFormat.FLOAT_FRAME_BYTES) || !id.current()) {
-            throw new IOException("分离输出不完整或音频文件已变更");
+                && Files.size(original) != (long) frames * AudioFormat.FLOAT_FRAME_BYTES)) {
+            throw new IOException("分离输出不完整");
         }
         if (!id.digest.matches("[a-f0-9]{64}")) throw new IllegalArgumentException("Invalid source identity");
-        var name = new CacheFileName(null, CacheFileName.CURRENT_MODEL, quick, id.digest);
+        var name = new CacheFileName(null, CacheFileName.CURRENT_MODEL, id.pcm, quick, id.digest);
         Path target = root.resolve(name.forTitle(title));
         Files.createDirectories(target.getParent());
         Path pending = staging.resolve("completed.jema");
@@ -198,9 +279,7 @@ final class StemCache implements AutoCloseable {
             if (!root.equals(target.getParent())) {
                 throw new IOException("缓存目录已变更");
             }
-            if (!id.current()) {
-                throw new IOException("音频文件已变更");
-            }
+            id.confirm(fingerprint);
             var replaced = new java.util.HashSet<Path>();
             for (Path file : entries()) {
                 var existing = CacheFileName.parse(file);
@@ -460,7 +539,7 @@ final class StemCache implements AutoCloseable {
         }
     }
 
-    private static MessageDigest sha256() {
+    static MessageDigest sha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {

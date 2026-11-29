@@ -58,6 +58,7 @@ final class TrackMixSession implements AutoCloseable {
     private final Path defaultCacheDirectory;
     private final Supplier<Track> currentTrack;
     private final PlaybackSource playbackSource;
+    private final StemCache.Fingerprint fingerprint;
     private final StemCache cache;
     private final PythonEngine engine;
     private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(
@@ -88,9 +89,14 @@ final class TrackMixSession implements AutoCloseable {
     }
 
     TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource) {
+        this(data, currentTrack, playbackSource, null);
+    }
+
+    TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource, StemCache.Fingerprint fingerprint) {
         this.data = data;
         this.currentTrack = currentTrack;
         this.playbackSource = playbackSource;
+        this.fingerprint = fingerprint == null ? path -> bass().fingerprint(path) : fingerprint;
         config = data.resolve("settings.properties");
         defaultCacheDirectory = data.resolve("cache").toAbsolutePath().normalize();
         options = saved = TrackMixOptions.read(config);
@@ -328,19 +334,21 @@ final class TrackMixSession implements AutoCloseable {
         try {
             Path input = staging.resolve("source.f32");
             Path output = staging.resolve("stems.f32");
-            if (!selected.identity.current()) {
-                throw new IOException("音频已变更，请重试");
-            }
+            var decoder = bass();
             task.stage("decode-prepare");
-            AudioFormat format = bass().decode(selected.track.path, input,
+            var decoded = decoder.decode(selected.track.path, input,
                     (completed, total) -> task.measure("decode", OperationProgress.Unit.BYTES, completed, total));
             task.check();
+            if (!selected.identity.digest().equals(decoded.digest())) {
+                throw new IOException("音频已变更，请重试");
+            }
+            AudioFormat format = decoded.format();
             engine.separate(task, input, output, format.rate(), parameters, quick);
             task.check();
             StemCache.Entry entry;
             try {
                 entry = cache.publish(selected.identity, selected.track.title, format.rate(), format.frames(), output, input, staging,
-                        options.cacheBytes(), quick, task);
+                        options.cacheBytes(), quick, task, decoder::fingerprint);
             } catch (IOException error) {
                 cacheRevision.incrementAndGet();
                 throw error;
@@ -433,19 +441,24 @@ final class TrackMixSession implements AutoCloseable {
                     }
                     selected = pending;
                 }
-                identity = StemCache.Identity.read(track.path);
+                identity = StemCache.Identity.read(track.path, fingerprint);
             } else if (revision == seenCacheRevision) {
                 return;
             }
             if (removes(identity, removingDigest)) return;
             Selection result;
+            String legacyDigest = null;
             try {
-                result = new Selection(track, identity, cache.lookup(identity, track.title), "");
+                var found = cache.lookupTrack(identity, track.title);
+                result = new Selection(track, identity, found.entry(), "");
+                legacyDigest = found.legacyDigest();
             } catch (IOException error) {
                 result = new Selection(track, identity, null, display(error));
             }
+            if (!identity.current()) return;
             if (publishCacheSelection(selected, result, revision)) {
-                rememberCacheTitle(identity.digest(), track.title);
+                if (result.entry != null) rememberCacheTitle(identity.digest(), track.title);
+                if (legacyDigest != null && !track.title.isBlank()) rememberCacheTitle(legacyDigest, track.title);
             }
         } catch (Exception error) {
             if (selected != null) {
@@ -557,18 +570,18 @@ final class TrackMixSession implements AutoCloseable {
     }
 
     private void rememberCacheTitle(String digest, String title) {
-        if (title.isBlank() || !needsTitle(catalog, digest)) return;
+        if (!needsCatalogUpdate(catalog, digest, title)) return;
         worker.execute(() -> {
-            if (needsTitle(catalog, digest)) refreshCatalog(digest, title);
+            if (needsCatalogUpdate(catalog, digest, title)) refreshCatalog(digest, title);
         });
     }
 
-    private static boolean needsTitle(CacheCatalog catalog, String digest) {
-        if (catalog == null) return false;
+    private static boolean needsCatalogUpdate(CacheCatalog catalog, String digest, String title) {
+        if (catalog == null) return true;
         for (var track : catalog.tracks) {
-            if (track.digest().equals(digest)) return track.title().isBlank();
+            if (track.digest().equals(digest)) return track.title().isBlank() && !title.isBlank();
         }
-        return false;
+        return true;
     }
 
     private void saveSettings() {

@@ -3,20 +3,20 @@ package dev.gaboron.spwtrackmix;
 import java.nio.file.Path;
 import java.util.regex.Pattern;
 
-record CacheFileName(String prefix, String model, boolean quick, String digest) {
+record CacheFileName(String prefix, String model, boolean pcm, boolean quick, String digest) {
     static final String CURRENT_MODEL = "a443a298";
     private static final Pattern NAME = Pattern.compile(
-            "(?:(.+) \\[)?([a-f0-9]{8})-(quick-)?([a-f0-9]{64})(\\])?\\.jema");
+            "(?:(.+) \\[)?([a-f0-9]{8})-(pcm-)?(quick-)?([a-f0-9]{64})(\\])?\\.jema");
 
     static CacheFileName parse(Path path) {
         var match = NAME.matcher(path.getFileName().toString());
-        if (!match.matches() || (match.group(1) == null) != (match.group(5) == null)) return null;
+        if (!match.matches() || (match.group(1) == null) != (match.group(6) == null)) return null;
         return new CacheFileName(match.group(1), match.group(2), match.group(3) != null,
-                match.group(4));
+                match.group(4) != null, match.group(5));
     }
 
     String key() {
-        return model + "-" + (quick ? "quick-" : "") + digest;
+        return model + "-" + (pcm ? "pcm-" : "") + (quick ? "quick-" : "") + digest;
     }
 
     String forTitle(String title) {

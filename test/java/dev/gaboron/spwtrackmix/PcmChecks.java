@@ -187,7 +187,7 @@ final class PcmChecks {
                 }
             }
             Files.write(raw, data.array());
-            var identity = StemCache.Identity.read(source);
+            var identity = StemCache.Identity.readLegacy(source);
             long compressedBudget = data.capacity() / 2;
             var progress = new ArrayList<OperationProgress.View>();
             var task = new PythonEngine.Task(event -> progress.add(event.view(0)), () -> 0);
@@ -245,7 +245,7 @@ final class PcmChecks {
             bytes[bytes.length - 1] ^= 1;
             Files.write(entry.path(), bytes);
             long size = Files.size(entry.path());
-            var otherIdentity = StemCache.Identity.read(other);
+            var otherIdentity = StemCache.Identity.readLegacy(other);
             Path limited = Files.createDirectory(directory.resolve("over-budget"));
             try {
                 cache.publish(otherIdentity, 48000, cacheFrames, raw, null, limited, size - 1, false);
@@ -272,7 +272,7 @@ final class PcmChecks {
                     "a corrupt block invalidated an independent seek");
             Files.writeString(source, "changed source");
             require(!identity.current(), "source rewrite not recognized");
-            require(!identity.digest().equals(StemCache.Identity.read(source).digest()), "source checksum did not change");
+            require(!identity.digest().equals(StemCache.Identity.readLegacy(source).digest()), "source checksum did not change");
         } finally {
             WindowsRecycle.recycle(directory);
         }
@@ -285,7 +285,7 @@ final class PcmChecks {
             Path defaultCache = Files.createDirectory(data.resolve("cache"));
             Path choice = Files.createDirectory(work.resolve("新缓存"));
             Path destination = Files.createDirectory(choice.resolve(TrackMixOptions.CACHE_FOLDER));
-            var identity = StemCache.Identity.read(Files.writeString(work.resolve("song"), "song source"));
+            var identity = StemCache.Identity.readLegacy(Files.writeString(work.resolve("song"), "song source"));
             int frames = 37;
             var samples = ByteBuffer.allocate(frames * StemCache.BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN);
             while (samples.hasRemaining()) samples.putFloat(.125f);
@@ -300,7 +300,7 @@ final class PcmChecks {
                 cache.catalog(identity.digest(), title);
             }
 
-            var otherName = new CacheFileName(null, CacheFileName.CURRENT_MODEL, true, "b".repeat(64));
+            var otherName = new CacheFileName(null, CacheFileName.CURRENT_MODEL, true, true, "b".repeat(64));
             Path conflict = Files.writeString(defaultCache.resolve(otherName.forTitle("原版本")), "original");
             Path existing = Files.writeString(destination.resolve(otherName.forTitle("目标版本")), "existing");
             Path oldStems = Files.writeString(defaultCache.resolve(otherName.key() + ".stems"), "unsupported");
@@ -356,7 +356,7 @@ final class PcmChecks {
             var first = new TrackMixSession.Track(firstPath, "First", "a");
             var second = new TrackMixSession.Track(secondPath, "Second", "b");
             var selected = new AtomicReference<>(first);
-            var cachedDigest = StemCache.Identity.read(secondPath).digest();
+            var cachedDigest = StemCache.Identity.readLegacy(secondPath).digest();
             Path cacheDir = Files.createDirectory(directory.resolve("cache"));
             Path cached = Files.write(cacheDir.resolve("9abcdef0-" + cachedDigest + ".jema"), new byte[1536]);
             Path orphan = Files.createFile(cacheDir.resolve("9abcdef0-quick-" + "a".repeat(64) + ".jema"));
@@ -364,7 +364,8 @@ final class PcmChecks {
             Path model = Files.write(assets.resolve("BS-Rofo-SW-Fixed.ckpt.part"), new byte[32]);
             var mix = MixSettings.DEFAULT.withVolume(3, 65).withMuted(1).withSolo(3);
             var preferences = new TrackMixOptions(24, true, true, true);
-            try (var session = new TrackMixSession(directory, selected::get)) {
+            try (var session = new TrackMixSession(directory, selected::get, () -> null,
+                    path -> StemCache.Identity.readLegacy(path).digest())) {
                 require(session.options().equals(new TrackMixOptions(23, true, true, false)),
                         "legacy mix did not preserve cache and inference preferences");
                 session.start();
