@@ -50,7 +50,7 @@ final class BassChecks {
             try {
                 var library = BassLibrary.resolveLoaded(bassPath);
                 Path pcm = workspace.resolve("decoded.f32");
-                AudioFormat decoded = library.decode(fixture, pcm, progress -> {});
+                AudioFormat decoded = library.decode(fixture, pcm, (completed, total) -> {});
                 require(decoded.rate() == 44100 && decoded.frames() == ProbeSignal.FRAME_COUNT
                         && Files.size(pcm) == ProbeSignal.FRAME_COUNT * 8L, "isolated decode lost frames");
                 var entry = fixtureCache(cache, fixture, workspace);

@@ -175,7 +175,7 @@ final class TrackMixSession implements AutoCloseable {
 
     boolean changeCacheDirectory(Path folder, Consumer<TrackMixJobs.Result> finished) {
         return jobs.maintain("缓存目录", task -> {
-            task.report("cache-directory", 0);
+            task.stage("cache-directory");
             return migrateCacheDirectory(folder, task);
         }, finished);
     }
@@ -218,7 +218,7 @@ final class TrackMixSession implements AutoCloseable {
                 }
             }
         }
-        int retained = migration.recycleOriginals();
+        int retained = migration.recycleOriginals(task);
         String result = parent == null ? "已恢复默认缓存目录" : "已更新缓存目录";
         return retained == 0 ? result : result + "，原目录保留 " + retained + " 个缓存文件";
     }
@@ -283,7 +283,7 @@ final class TrackMixSession implements AutoCloseable {
 
     void removeModel() {
         jobs.maintain("模型", task -> {
-            engine.removeModel();
+            engine.removeModel(task);
             return "模型文件已移入回收站";
         });
     }
@@ -305,11 +305,12 @@ final class TrackMixSession implements AutoCloseable {
 
     private void clearCache(String digest, String title) {
         jobs.maintain(title, task -> {
+            task.stage("recycle");
             removingDigest = digest;
             cacheRevision.incrementAndGet();
             try {
                 bypassCurrent(digest);
-                cache.clear(digest);
+                cache.clear(digest, task);
                 return "音轨缓存已移入回收站";
             } finally {
                 removingDigest = null;
@@ -330,17 +331,16 @@ final class TrackMixSession implements AutoCloseable {
             if (!selected.identity.current()) {
                 throw new IOException("音频已变更，请重试");
             }
-            task.report("decode", 0);
+            task.stage("decode-prepare");
             AudioFormat format = bass().decode(selected.track.path, input,
-                    progress -> task.report("decode", progress));
+                    (completed, total) -> task.measure("decode", OperationProgress.Unit.BYTES, completed, total));
             task.check();
             engine.separate(task, input, output, format.rate(), parameters, quick);
             task.check();
-            task.report("cache", 0);
             StemCache.Entry entry;
             try {
                 entry = cache.publish(selected.identity, selected.track.title, format.rate(), format.frames(), output, input, staging,
-                        options.cacheBytes(), quick);
+                        options.cacheBytes(), quick, task);
             } catch (IOException error) {
                 cacheRevision.incrementAndGet();
                 throw error;

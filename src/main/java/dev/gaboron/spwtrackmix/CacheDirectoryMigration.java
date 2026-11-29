@@ -30,13 +30,14 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
         boolean sameVolume = Files.getFileStore(source).equals(Files.getFileStore(target));
         long totalBytes = 0;
         for (Path file : files) totalBytes += Files.size(file);
-        long completed = 0;
+        var progress = new CopyProgress(task, totalBytes);
         for (Path file : files) {
             task.check();
             String key = CacheFileName.parse(file).key();
             var copies = targetFiles.computeIfAbsent(key, ignored -> new ArrayList<>());
             Path destination = target.resolve(file.getFileName().toString());
-            if (copies.isEmpty() && transfer(file, destination, sameVolume, task)) {
+            long size = Files.size(file);
+            if (copies.isEmpty() && transfer(file, destination, sameVolume, progress)) {
                 copies.add(destination);
                 transferred.add(file);
             } else if (includesSameContent(file, copies)) {
@@ -44,10 +45,10 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
             } else {
                 conflicts++;
             }
-            completed += Files.size(file);
-            task.report("cache-directory", totalBytes == 0 ? 0 : completed / (double) totalBytes);
+            progress.completeFile(size);
         }
         task.check();
+        task.stage("cache-directory");
         var existingTitles = StemCache.readTitles(target);
         var mergedTitles = new Properties();
         mergedTitles.putAll(StemCache.readTitles(source));
@@ -63,7 +64,7 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
         return false;
     }
 
-    private static boolean transfer(Path source, Path destination, boolean sameVolume, PythonEngine.Task task)
+    private static boolean transfer(Path source, Path destination, boolean sameVolume, CopyProgress progress)
             throws IOException {
         try {
             if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) return sameContent(source, destination);
@@ -77,7 +78,7 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
                     // Filesystems without hard links use the same copy path as a different volume.
                 }
             }
-            copyComplete(source, destination, task);
+            copyComplete(source, destination, progress);
             return true;
         } catch (FileAlreadyExistsException concurrent) {
             return sameContent(source, destination);
@@ -90,18 +91,19 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
                 && ((sameFilesystem && Files.isSameFile(source, destination)) || Files.mismatch(source, destination) == -1);
     }
 
-    private static void copyComplete(Path source, Path destination, PythonEngine.Task task) throws IOException {
+    private static void copyComplete(Path source, Path destination, CopyProgress progress) throws IOException {
         Path pending = Files.createTempFile(destination.getParent(), ".cache-move-", ".pending");
         try {
             try (var input = Files.newInputStream(source); var output = Files.newOutputStream(pending)) {
                 byte[] buffer = new byte[1024 * 1024];
                 for (int count; (count = input.read(buffer)) != -1;) {
-                    task.check();
+                    progress.task.check();
                     output.write(buffer, 0, count);
+                    progress.copied(count);
                 }
             }
             Files.setLastModifiedTime(pending, Files.getLastModifiedTime(source));
-            task.check();
+            progress.task.check();
             // Both paths are in the same directory. The move cannot overwrite a conflicting cache.
             Files.move(pending, destination);
         } finally {
@@ -115,16 +117,50 @@ record CacheDirectoryMigration(List<Path> transferred, int conflicts) {
         }
     }
 
-    int recycleOriginals() {
+    int recycleOriginals(PythonEngine.Task task) {
+        task.measure("recycle", OperationProgress.Unit.FILES, 0, transferred.size());
         int retained = conflicts;
-        for (Path source : transferred) {
+        for (int i = 0; i < transferred.size(); i++) {
+            Path source = transferred.get(i);
             try {
                 WindowsRecycle.recycle(source);
             } catch (IOException error) {
                 retained++;
                 LOG.log(System.Logger.Level.WARNING, "Could not recycle migrated cache " + source, error);
             }
+            task.measure("recycle", OperationProgress.Unit.FILES, i + 1, transferred.size());
         }
         return retained;
+    }
+
+    private static final class CopyProgress {
+        private final PythonEngine.Task task;
+        private final long total;
+        private long completed;
+        private long copied;
+        private long inFile;
+
+        CopyProgress(PythonEngine.Task task, long total) {
+            this.task = task;
+            this.total = total;
+            report();
+        }
+
+        void copied(int count) {
+            copied += count;
+            inFile += count;
+            report();
+        }
+
+        void completeFile(long size) {
+            completed += size;
+            inFile = 0;
+            report();
+        }
+
+        private void report() {
+            // Hard links and matches advance the migration without transferring bytes.
+            task.measure("cache-directory", OperationProgress.Unit.BYTES, completed + inFile, total, copied);
+        }
     }
 }

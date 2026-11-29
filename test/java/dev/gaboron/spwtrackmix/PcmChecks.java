@@ -79,7 +79,8 @@ final class PcmChecks {
         cacheMigrationChecks();
         playbackSessionChecks();
         queueChecks();
-        System.out.println("Mixer, loudness, cached PCM, source-positioned FFT per-track resets, and queued separation verified.");
+        progressChecks();
+        System.out.println("Mixer, loudness, cached PCM, FFT resets, queued separation, and operation progress verified.");
     }
 
     private static void mixerControlChecks() {
@@ -188,7 +189,15 @@ final class PcmChecks {
             Files.write(raw, data.array());
             var identity = StemCache.Identity.read(source);
             long compressedBudget = data.capacity() / 2;
-            var rough = cache.publish(identity, 48000, cacheFrames, raw, null, directory, compressedBudget, true);
+            var progress = new ArrayList<OperationProgress.View>();
+            var task = new PythonEngine.Task(event -> progress.add(event.view(0)), () -> 0);
+            var rough = cache.publish(identity, "", 48000, cacheFrames, raw, null, directory, compressedBudget, true, task);
+            var encoding = progress.stream().filter(event -> event.stage().equals("encode")).toList();
+            require(encoding.getFirst().determinate() && encoding.getFirst().fraction() == 0
+                    && encoding.getLast().fraction() == 1, "JEMA encoder did not report its measured range");
+            require(progress.indexOf(encoding.getLast()) < progress.indexOf(progress.stream()
+                            .filter(event -> event.stage().equals("flush")).findFirst().orElseThrow()),
+                    "JEMA encoding progress did not switch to finalizing");
             require(rough.quick() && cache.lookup(identity).quick(), "rough extraction was not reusable");
             var entry = cache.publish(identity, 48000, cacheFrames, raw, null, directory, compressedBudget, false);
             require(!cache.lookup(identity).quick() && cache.lookup(identity).path().equals(entry.path())
@@ -298,7 +307,7 @@ final class PcmChecks {
 
             try (var otherFs = FileSystems.newFileSystem(work.resolve("copy-target.zip"), Map.of("create", "true"))) {
                 Path copied = otherFs.getPath("/");
-                var copy = CacheDirectoryMigration.prepare(defaultCache, copied, new PythonEngine.Task((stage, progress) -> {}));
+                var copy = CacheDirectoryMigration.prepare(defaultCache, copied, new PythonEngine.Task(progress -> {}));
                 require(copy.transferred().size() == 2 && Files.isRegularFile(named)
                         && Files.mismatch(named, copied.resolve(named.getFileName().toString())) == -1,
                         "copying across filesystems failed before commit");
@@ -525,7 +534,7 @@ final class PcmChecks {
         try (var jobs = new TrackMixJobs(work::addLast, () -> {}, clock::get)) {
             jobs.separate("First song", "a", false, task -> {
                 ran.add("a");
-                task.report("gpu32", .48);
+                task.measure("gpu32", OperationProgress.Unit.AUDIO_SECONDS, 48, 100);
                 var view = jobs.snapshot("b");
                 require(view.currentQueued() && view.items().size() == 2, "new song is not queued");
                 var active = view.items().getFirst();
@@ -566,6 +575,44 @@ final class PcmChecks {
             clock.set(TimeUnit.SECONDS.toNanos(8));
             require(jobs.snapshot("a").notice().isEmpty(), "a job notice outlived its display duration");
         }
+    }
+
+    private static void progressChecks() {
+        var clock = new AtomicLong();
+        var latest = new AtomicReference<OperationProgress>();
+        var task = new PythonEngine.Task(latest::set, clock::get);
+        task.workerProgress("trackmix\tconnect");
+        clock.set(TimeUnit.SECONDS.toNanos(3));
+        var connecting = latest.get().view(clock.get());
+        require(!connecting.determinate() && connecting.label().contains("已用 3 秒"),
+                "an unmeasurable stage must show elapsed time");
+
+        task.workerProgress("trackmix\tdownload\t3145728\t4194304");
+        var resumed = latest.get().view(clock.get());
+        require(resumed.determinate() && resumed.fraction() == .75 && !resumed.label().contains("MiB/s"),
+                "resumed bytes counted toward network speed");
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        task.workerProgress("trackmix\tdownload\t3670016\t4194304");
+        require(latest.get().view(clock.get()).label().contains("512.0 KiB/s"), "transfer speed used the wrong interval");
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(5));
+        require(!latest.get().view(clock.get()).label().contains("KiB/s"), "stalled transfer kept showing stale speed");
+        task.workerProgress("trackmix\tconnect");
+        task.workerProgress("trackmix\tdownload\t0\t4194304");
+        require(latest.get().view(clock.get()).label().equals("下载模型 0%"), "download retry kept the old progress");
+        task.workerProgress("trackmix\tdownload\t4194303\t4194304");
+        require(latest.get().view(clock.get()).label().equals("下载模型 99%"), "incomplete download rounded to 100%");
+        task.workerProgress("trackmix\tdownload\t4194304\t4194304");
+        require(latest.get().view(clock.get()).label().startsWith("下载模型 100%"), "completion percentage was hidden");
+
+        task.measure("dependency-download", OperationProgress.Unit.BYTES, 0, 0);
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        task.measure("dependency-download", OperationProgress.Unit.BYTES, 2048, 0);
+        var unknownSize = latest.get().view(clock.get());
+        require(!unknownSize.determinate() && unknownSize.label().contains("2.0 KiB/s"),
+                "a transfer without a total can still show measured speed");
+        task.cancel();
+        task.stage("verify");
+        require(latest.get().stage().equals("dependency-download"), "cancelled jobs continued to publish progress");
     }
 
     private static void fill(MemorySegment memory, float value) {

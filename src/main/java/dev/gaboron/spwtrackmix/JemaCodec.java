@@ -2,10 +2,12 @@ package dev.gaboron.spwtrackmix;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -37,15 +39,25 @@ final class JemaCodec implements AutoCloseable {
 
     record Info(int rate, int frames, byte[] metadata) {}
 
-    void encode(Path raw, Path destination, int rate, int frames, byte[] metadata) throws IOException {
-        StemCache.checkInterrupted();
+    void encode(Path raw, Path destination, int rate, int frames, byte[] metadata, PythonEngine.Task task)
+            throws IOException {
+        task.check();
+        task.stage("encode-prepare");
         Path log = destination.resolveSibling("jema-error.txt");
         Process process = command("encode", raw.toString(), destination.toString(), Integer.toString(rate),
                 Integer.toString(frames), Base64.getEncoder().encodeToString(metadata))
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(log.toFile())
                 .start();
         try {
+            task.bind(process);
+            try (var output = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = output.readLine()) != null) {
+                    task.check();
+                    task.workerProgress(line);
+                }
+            }
+            task.check();
             if (process.waitFor() != 0) {
                 try (var errors = Files.newInputStream(log)) {
                     String message = new String(errors.readNBytes(2048), StandardCharsets.UTF_8).strip();
@@ -56,6 +68,7 @@ final class JemaCodec implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException("JEMA 编码已取消");
         } finally {
+            task.unbind(process);
             if (process.isAlive()) {
                 process.destroyForcibly();
                 process.onExit().join();

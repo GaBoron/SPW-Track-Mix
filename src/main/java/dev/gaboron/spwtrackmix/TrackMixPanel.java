@@ -53,12 +53,12 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         var draft = view.settings;
         if (draft == null) {
             mixer(controls, status, track, path != null);
+            queue(controls, status.queue(), view.openedAfter);
         } else if (draft.manageCache) {
-            manageCache(controls, draft, status, session.cacheCatalog());
+            manageCache(controls, draft, status, session.cacheCatalog(), view.openedAfter);
         } else {
-            settings(controls, draft, status);
+            settings(controls, draft, status, view.openedAfter);
         }
-        queue(controls, status.queue(), view.openedAfter);
         if (draft == null && track != null && status.ready()) {
             faders(controls, status.mix());
         }
@@ -136,17 +136,19 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
                 String kind = switch (job.kind()) {
                     case QUICK -> "快速分离";
                     case STANDARD -> "标准分离";
-                    case MAINTENANCE -> "维护";
+                    case MAINTENANCE -> "";
                 };
                 String progress = job.cancelling() ? "正在取消"
                         : job.running() ? job.progress().label() : "排队 · 第 " + index + " 位";
+                String detail = kind.isEmpty() ? progress : kind + " · " + progress;
                 rows.add(group("row", "job." + job.id(), 0, 6, List.of(
                         node("column", "details", "fill", true, "gap", 3, "children", List.of(
                                 text("name", job.title(), false),
-                                node("text", "progress-label", "text", kind + " · " + progress, "muted", true, "size", 12))),
+                                node("text", "progress-label", "text", detail, "muted", true, "size", 12, "lines", 2))),
                         chip("cancel." + job.id(), "取消", false, !job.cancelling()))));
-                rows.add(node("progress", "progress." + job.id(), "value",
-                        job.running() ? job.progress().fraction() : 0d));
+                if (job.running() && !job.cancelling() && job.progress().determinate()) {
+                    rows.add(node("progress", "progress." + job.id(), "value", job.progress().fraction()));
+                }
             }
             controls.add(node("divider", "queue-divider"));
             controls.add(group("column", "queue", 12, 6, rows));
@@ -158,7 +160,8 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         }
     }
 
-    private void settings(List<Map<String, Object>> controls, SettingsDraft draft, TrackMixSession.Status status) {
+    private void settings(List<Map<String, Object>> controls, SettingsDraft draft, TrackMixSession.Status status,
+                          int openedAfter) {
         var options = draft.options;
         controls.add(pageHeading("settings", "混音设置", "back", "返回调音台"));
         boolean idle = status.queue().items().isEmpty();
@@ -178,6 +181,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
             model.add(confirmation("将模型文件移入回收站？", "confirmModel", "cancelModel", idle));
         }
         controls.add(group("column", "model-card", 12, 8, model));
+        queue(controls, status.queue(), openedAfter);
         controls.add(node("divider", "settings-divider"));
         controls.add(group("column", "settings-content", 12, 8, List.of(
                 node("text", "cache-directory", "text", "缓存目录", "emphasis", true),
@@ -197,7 +201,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
     }
 
     private static void manageCache(List<Map<String, Object>> controls, SettingsDraft draft, TrackMixSession.Status status,
-                                    TrackMixSession.CacheCatalog catalog) {
+                                    TrackMixSession.CacheCatalog catalog, int openedAfter) {
         var tracks = catalog == null ? List.<StemCache.CachedTrack>of() : catalog.tracks();
         int lastPage = Math.max(0, (tracks.size() - 1) / CACHE_PAGE_SIZE);
         draft.cachePage = Math.clamp(draft.cachePage, 0, lastPage);
@@ -213,6 +217,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
                                 chip("deleteAll", "清空", false, idle && !confirmAll && !tracks.isEmpty()
                                         && catalog.error().isBlank()))),
                         text("total", total, true))));
+        queue(controls, status.queue(), openedAfter);
         if (catalog == null || !catalog.error().isBlank() || tracks.isEmpty()) {
             return;
         }

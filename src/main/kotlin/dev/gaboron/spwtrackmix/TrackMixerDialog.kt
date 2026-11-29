@@ -34,6 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -95,7 +97,7 @@ private fun TrackMixerContent(session: TrackMixSession, cacheDirectories: CacheD
                 size = ControlSize.Small)
         }
         if (manage) {
-            ModelAndCache(session, cacheDirectories, state, options) {
+            ModelAndCache(session, cacheDirectories, state, options, openedAfter) {
                 manage = false
                 update()
             }
@@ -198,9 +200,8 @@ private fun SeparationQueue(queue: TrackMixJobs.Snapshot, openedAfter: Int, canc
             val kind = when (job.kind()) {
                 TrackMixJobs.Kind.STANDARD -> "标准分离"
                 TrackMixJobs.Kind.QUICK -> "快速分离"
-                else -> "模型和缓存"
+                else -> ""
             }
-            val fraction = job.progress().fraction().coerceIn(0.0, 1.0)
             val progress = when {
                 job.cancelling() -> "正在取消"
                 !job.running() -> "排队 · 第 $index 位"
@@ -210,14 +211,20 @@ private fun SeparationQueue(queue: TrackMixJobs.Snapshot, openedAfter: Int, canc
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text(job.title(), style = SaltTheme.textStyles.main, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("$kind · $progress", style = SaltTheme.textStyles.sub, color = SaltTheme.colors.subText)
+                    Text(if (kind.isEmpty()) progress else "$kind · $progress",
+                        style = SaltTheme.textStyles.sub, color = SaltTheme.colors.subText)
                 }
                 Button(onClick = { cancel(job.id()) }, text = "取消", enabled = !job.cancelling(),
                     appearance = ButtonAppearance.Subtle, size = ControlSize.Small)
             }
-            Box(Modifier.fillMaxWidth().height(3.dp).clip(SaltTheme.shapes.small).background(SaltTheme.colors.stroke)) {
-                Box(Modifier.fillMaxHeight().fillMaxWidth(if (job.running()) fraction.toFloat() else 0f)
-                    .background(SaltTheme.colors.highlight))
+            if (job.running() && !job.cancelling() && job.progress().determinate()) {
+                val fraction = job.progress().fraction().toFloat()
+                Box(Modifier.fillMaxWidth().height(3.dp).clip(SaltTheme.shapes.small)
+                    .background(SaltTheme.colors.stroke).semantics {
+                        progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                    }) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(fraction).background(SaltTheme.colors.highlight))
+                }
             }
         }
     }
@@ -230,7 +237,7 @@ private fun SeparationQueue(queue: TrackMixJobs.Snapshot, openedAfter: Int, canc
 
 @Composable
 private fun ModelAndCache(session: TrackMixSession, cacheDirectories: CacheDirectoryActions,
-                          status: TrackMixSession.Status, options: TrackMixOptions, finished: () -> Unit) {
+                          status: TrackMixSession.Status, options: TrackMixOptions, openedAfter: Int, finished: () -> Unit) {
     var cacheGiB by remember { mutableStateOf(options.cacheGiB()) }
     var quality by remember { mutableStateOf(options.quality()) }
     var fp16 by remember { mutableStateOf(options.fp16()) }
@@ -241,6 +248,10 @@ private fun ModelAndCache(session: TrackMixSession, cacheDirectories: CacheDirec
     Text("BS-RoFormer SW Fixed", style = SaltTheme.textStyles.main)
     Text(if (status.modelReady()) "模型已下载" else "首次分离时下载模型",
         color = SaltTheme.colors.subText, style = SaltTheme.textStyles.sub)
+    if (!status.modelReady()) {
+        Button(onClick = session::prepareModel, text = "下载模型", enabled = idle,
+            appearance = ButtonAppearance.Subtle, size = ControlSize.Small)
+    }
     Text("音轨缓存 %.2f GiB".format(status.cacheBytes() / 1073741824.0), style = SaltTheme.textStyles.sub)
     Text(session.cacheDirectory().toString(), style = SaltTheme.textStyles.sub, color = SaltTheme.colors.subText,
         maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -249,6 +260,7 @@ private fun ModelAndCache(session: TrackMixSession, cacheDirectories: CacheDirec
         Button(onClick = cacheDirectories::reset, text = "恢复默认", enabled = idle && options.cacheParent() != null,
             appearance = ButtonAppearance.Subtle, size = ControlSize.Small)
     }
+    SeparationQueue(status.queue(), openedAfter, session::cancel)
 
     RoundedColumn {
         ItemSlider(cacheGiB.toFloat(), { cacheGiB = it.roundToInt() }, "缓存上限", sub = "$cacheGiB GiB",
@@ -259,12 +271,8 @@ private fun ModelAndCache(session: TrackMixSession, cacheDirectories: CacheDirec
         Toggle("CUDA FP16", !cpu, fp16 && !cpu) { fp16 = !fp16 }
         Toggle("仅 CPU", true, cpu) { cpu = !cpu }
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Button(onClick = { session.setOptions(cacheGiB, quality, cpu, fp16); finished() },
-            text = "保存设置", size = ControlSize.Small)
-        Button(onClick = { session.prepareModel(); finished() }, text = "准备模型", enabled = idle,
-            appearance = ButtonAppearance.Subtle, size = ControlSize.Small)
-    }
+    Button(onClick = { session.setOptions(cacheGiB, quality, cpu, fp16); finished() },
+        text = "保存设置", size = ControlSize.Small)
     Spacer(Modifier.height(2.dp))
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Button(onClick = { confirm = "当前歌曲缓存" }, text = "清除当前歌曲",

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using Jema;
@@ -37,9 +38,12 @@ void Encode(string raw, string destination, int rate, int frames, string metadat
     if (frames <= 0 || input.Length != (long)frames * bytesPerFrame)
         throw new InvalidDataException("The stem PCM length changed before encoding.");
     using var output = File.Open(destination, FileMode.CreateNew, FileAccess.ReadWrite);
-    JemaEncoder.Encode(input, output, layout, frames,
+    var monitored = new EncodingInput(input);
+    JemaEncoder.Encode(monitored, output, layout, frames,
         new EncoderOptions { WorkerCount = Math.Clamp(Environment.ProcessorCount, 1, 4) },
         new JemaMetadata(null, Convert.FromBase64String(metadata)));
+    monitored.Report(input.Length);
+    Console.WriteLine("trackmix\tflush");
     output.Flush(flushToDisk: true);
 }
 
@@ -114,3 +118,38 @@ void Serve()
 static bool IsCodecError(Exception error) =>
     error is IOException or InvalidDataException or ArgumentException or ArithmeticException
         or FormatException or UnauthorizedAccessException;
+
+// The encoder reads a bounded batch of PCM ahead of compression. The final
+// sample is sent only after all blocks and the index have been encoded.
+sealed class EncodingInput(FileStream input) : Stream
+{
+    private readonly Stopwatch sinceReport = Stopwatch.StartNew();
+    private bool started;
+
+    public void Report(long completed)
+    {
+        Console.WriteLine(FormattableString.Invariant($"trackmix\tencode\t{completed}\t{Length}"));
+        sinceReport.Restart();
+    }
+
+    public override int Read(Span<byte> buffer)
+    {
+        if (!started || sinceReport.ElapsedMilliseconds >= 150)
+        {
+            started = true;
+            Report(input.Position);
+        }
+        return input.Read(buffer);
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length { get; } = input.Length;
+    public override long Position { get => input.Position; set => throw new NotSupportedException(); }
+    public override void Flush() => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}

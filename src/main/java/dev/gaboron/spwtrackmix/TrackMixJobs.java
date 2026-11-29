@@ -16,27 +16,7 @@ final class TrackMixJobs implements AutoCloseable {
 
     enum Kind { STANDARD, QUICK, MAINTENANCE }
 
-    record Progress(String stage, double fraction) {
-        String label() {
-            String text = switch (stage) {
-                case "" -> "准备开始";
-                case "runtime" -> "准备本地推理环境";
-                case "download" -> "下载模型";
-                case "verify" -> "校验模型";
-                case "load" -> "载入模型";
-                case "decode" -> "解码原曲";
-                case "gpu32" -> "CUDA FP32 分离";
-                case "gpu16" -> "CUDA FP16 分离";
-                case "cpu" -> "CPU 分离";
-                case "fallback" -> "切换推理设备或精度";
-                case "finish", "cache", "done" -> "写入音轨缓存";
-                case "cache-directory" -> "切换缓存目录";
-                default -> "正在处理";
-            };
-            return fraction > 0.001 && fraction < 0.999 ? text + " " + Math.round(fraction * 100) + "%" : text;
-        }
-    }
-    record Item(int id, String title, Kind kind, boolean running, boolean cancelling, Progress progress) {}
+    record Item(int id, String title, Kind kind, boolean running, boolean cancelling, OperationProgress.View progress) {}
     record Snapshot(List<Item> items, boolean currentQueued, String notice, int noticeId) {
         String noticeAfter(int openedAfter) {
             return noticeId > openedAfter ? notice : "";
@@ -88,13 +68,14 @@ final class TrackMixJobs implements AutoCloseable {
 
     synchronized Snapshot snapshot(String digest) {
         var items = new ArrayList<Item>();
+        long now = nanoTime.getAsLong();
         if (active != null) {
-            items.add(active.view(true));
+            items.add(active.view(true, now));
         }
         for (Job job : waiting) {
-            items.add(job.view(false));
+            items.add(job.view(false, now));
         }
-        String visibleNotice = nanoTime.getAsLong() - noticeStarted < NOTICE_DURATION ? notice : "";
+        String visibleNotice = now - noticeStarted < NOTICE_DURATION ? notice : "";
         return new Snapshot(List.copyOf(items), digest != null && contains(digest), visibleNotice, noticeId);
     }
 
@@ -104,7 +85,7 @@ final class TrackMixJobs implements AutoCloseable {
     }
 
     private void queue(String title, String digest, Kind kind, Work work, Consumer<Result> finished) {
-        waiting.addLast(new Job(++nextId, title, digest, kind, work, finished));
+        waiting.addLast(new Job(++nextId, title, digest, kind, work, finished, nanoTime));
         notice = "";
         if (active == null) {
             startNext();
@@ -127,6 +108,7 @@ final class TrackMixJobs implements AutoCloseable {
         boolean success = false;
         try {
             job.task.check();
+            job.task.stage("");
             result = job.work.run(job.task);
             success = true;
         } catch (CancellationException | InterruptedException cancelled) {
@@ -192,22 +174,23 @@ final class TrackMixJobs implements AutoCloseable {
         private final Kind kind;
         private final Work work;
         private final Consumer<Result> finished;
-        private volatile Progress progress = new Progress("", 0);
+        private volatile OperationProgress progress;
         private Thread thread;
-        private final PythonEngine.Task task = new PythonEngine.Task((stage, fraction) ->
-                progress = new Progress(stage, fraction));
+        private final PythonEngine.Task task;
 
-        Job(int id, String title, String digest, Kind kind, Work work, Consumer<Result> finished) {
+        Job(int id, String title, String digest, Kind kind, Work work, Consumer<Result> finished, LongSupplier nanoTime) {
             this.id = id;
             this.title = title;
             this.digest = digest;
             this.kind = kind;
             this.work = work;
             this.finished = finished;
+            task = new PythonEngine.Task(value -> progress = value, nanoTime);
+            task.stage("");
         }
 
-        Item view(boolean running) {
-            return new Item(id, title, kind, running, task.cancelled(), progress);
+        Item view(boolean running, long now) {
+            return new Item(id, title, kind, running, task.cancelled(), progress.view(now));
         }
     }
 }

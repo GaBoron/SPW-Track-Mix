@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -29,18 +30,40 @@ class ModelError(Exception):
     pass
 
 
-def progress(stage, fraction=0):
-    print(f"trackmix\t{stage}\t{max(0, min(fraction, 1)):.6f}", flush=True)
+def progress(stage):
+    print(f"trackmix\t{stage}", flush=True)
 
 
-def digest(path):
+class Progress:
+    def __init__(self, stage, total, completed=0):
+        self.stage = stage
+        self.total = total
+        self.last = 0
+        self.update(completed)
+
+    def update(self, completed):
+        now = time.monotonic()
+        if self.last == 0 or now - self.last >= 0.15 or completed == self.total:
+            print(f"trackmix\t{self.stage}\t{completed}\t{self.total}", flush=True)
+            self.last = now
+
+
+def digest(path, size, stage):
+    progress(stage)
+    meter = Progress(stage, size)
+    digest = hashlib.sha256()
+    checked = 0
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+            checked += len(block)
+            meter.update(checked)
+    return digest.hexdigest()
 
 
-def download(url, pending, expected_bytes, offset):
+def download(url, pending, expected_bytes, offset, stage):
     headers = {"Range": f"bytes={offset}-"} if offset else {}
-    progress("download", offset / expected_bytes)
+    progress("connect")
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as source:
         if source.status == 200:
             offset = 0
@@ -49,13 +72,14 @@ def download(url, pending, expected_bytes, offset):
             raise ModelError("返回了无效的下载范围")
 
         received = offset
+        meter = Progress(stage, expected_bytes, offset)
         with pending.open("ab" if offset else "wb") as output:
-            while block := source.read(1024 * 1024):
+            while block := source.read1(1024 * 1024):
                 received += len(block)
                 if received > expected_bytes:
                     raise ModelError("文件大小不符")
                 output.write(block)
-                progress("download", received / expected_bytes)
+                meter.update(received)
         if received != expected_bytes:
             raise ModelError("传输中断")
     return offset > 0
@@ -83,24 +107,27 @@ def download_reason(error):
 
 
 def fetch(directory, name, expected_hash, expected_bytes):
+    download_stage = "download" if name == WEIGHTS else "download-config"
+    verify_stage = "verify" if name == WEIGHTS else "verify-config"
     target = directory / name
-    if target.is_file() and target.stat().st_size == expected_bytes and digest(target) == expected_hash:
+    if (target.is_file() and target.stat().st_size == expected_bytes
+            and digest(target, expected_bytes, verify_stage) == expected_hash):
         return target
 
     pending = target.with_suffix(target.suffix + ".part")
     failures = []
     for host in MODEL_HOSTS:
         offset = pending.stat().st_size if pending.is_file() else 0
-        if offset == expected_bytes and digest(pending) == expected_hash:
+        if offset == expected_bytes and digest(pending, expected_bytes, verify_stage) == expected_hash:
             break
         url = f"https://{host}/enerjazzer/BS-ROFO-SW-Fixed/resolve/{REVISION}/{name}"
         try:
-            resumed = download(url, pending, expected_bytes, offset if offset < expected_bytes else 0)
-            checksum = digest(pending)
+            resumed = download(url, pending, expected_bytes, offset if offset < expected_bytes else 0, download_stage)
+            checksum = digest(pending, expected_bytes, verify_stage)
             if checksum != expected_hash and resumed:
                 # A stale partial file may have contributed the bad bytes.
-                download(url, pending, expected_bytes, 0)
-                checksum = digest(pending)
+                download(url, pending, expected_bytes, 0, download_stage)
+                checksum = digest(pending, expected_bytes, verify_stage)
             if checksum != expected_hash:
                 raise ModelError("完整性校验失败")
         except (ModelError, urllib.error.URLError, TimeoutError, ConnectionError, ssl.SSLError,
@@ -120,7 +147,6 @@ def fetch(directory, name, expected_hash, expected_bytes):
 def model_files(directory):
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        progress("verify")
         checkpoint = fetch(directory, WEIGHTS, WEIGHTS_HASH, WEIGHTS_BYTES)
         configuration = fetch(directory, CONFIG, CONFIG_HASH, 4613)
         return checkpoint, configuration
@@ -147,14 +173,15 @@ def demix(model, audio, chunk, hop, stft_hop, device, fp16, progress_base, progr
     import torch
 
     frames = len(audio)
+    stage = "gpu16" if fp16 else "gpu32" if device == "cuda" else "cpu"
+    audio_seconds = frames / RATE / progress_scale
+    meter = Progress(stage, audio_seconds, progress_base * audio_seconds)
     fade = chunk - hop
     starts = [0]
     while starts[-1] + chunk < frames:
         starts.append(starts[-1] + hop)
     result = np.zeros((frames, 6, 2), dtype=np.float32)
     weights = np.zeros(frames, dtype=np.float32)
-    stage = "gpu16" if fp16 else "gpu32" if device == "cuda" else "cpu"
-    progress(stage, progress_base)
     with torch.inference_mode():
         for index, start in enumerate(starts):
             end = min(start + chunk, frames)
@@ -180,12 +207,14 @@ def demix(model, audio, chunk, hop, stft_hop, device, fp16, progress_base, progr
                 window[-ramp:] *= np.arange(ramp, 0, -1, dtype=np.float32) / (fade + 1)
             result[start:end] += block_result * window[:, None, None]
             weights[start:end] += window
-            progress(stage, progress_base + progress_scale * (index + 1) / len(starts))
+            fraction = progress_base + progress_scale * (index + 1) / len(starts)
+            meter.update(fraction * audio_seconds)
     result /= weights[:, None, None]
     return result
 
 
 def separate(args):
+    progress("runtime")
     import numpy as np
     import torch
     import yaml
@@ -206,6 +235,7 @@ def separate(args):
     torch.set_num_threads(max(1, min(6, os.cpu_count() or 1)))
     torch.backends.cuda.matmul.allow_tf32 = args.quick
 
+    progress("prepare-input")
     source_size = args.input.stat().st_size
     if source_size == 0 or source_size % 8:
         raise ValueError("Incomplete stereo float PCM input")
@@ -214,6 +244,7 @@ def separate(args):
         pcm = np.fromfile(source, dtype="<f4").reshape(-1, 2)
     if not np.isfinite(pcm).all():
         raise ValueError("Decoded PCM contains invalid samples")
+    progress("resample")
     audio = resize(pcm, args.rate, RATE)
     del pcm
 
@@ -263,8 +294,16 @@ def separate(args):
     native = resize(estimates[:, CACHE_ORDER, :], RATE, args.rate, frame_count)
     if not np.isfinite(native).all():
         raise ValueError("The resampled result contains invalid PCM")
+    pcm_type = np.dtype("<f4")
+    bytes_per_frame = len(CACHE_ORDER) * 2 * pcm_type.itemsize
+    frames_per_block = 1024 * 1024 // bytes_per_frame
+    meter = Progress("write-pcm", len(native) * bytes_per_frame)
+    written = 0
     with args.output.open("wb") as output:
-        native.astype("<f4", copy=False).tofile(output)
+        for start in range(0, len(native), frames_per_block):
+            block = np.ascontiguousarray(native[start:start + frames_per_block], dtype=pcm_type)
+            written += output.write(memoryview(block).cast("B"))
+            meter.update(written)
 
 
 def main():
@@ -284,7 +323,6 @@ def main():
         parser.error("--output and a supported sample rate are required")
     else:
         separate(args)
-    progress("done", 1)
 
 
 if __name__ == "__main__":

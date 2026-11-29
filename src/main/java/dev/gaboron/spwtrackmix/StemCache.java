@@ -155,6 +155,11 @@ final class StemCache implements AutoCloseable {
 
     Entry publish(Identity id, String title, int rate, int frames, Path raw, Path original, Path staging, long limit,
                   boolean quick) throws IOException {
+        return publish(id, title, rate, frames, raw, original, staging, limit, quick, new PythonEngine.Task(ignored -> {}));
+    }
+
+    Entry publish(Identity id, String title, int rate, int frames, Path raw, Path original, Path staging, long limit,
+                  boolean quick, PythonEngine.Task task) throws IOException {
         long dataBytes = (long) frames * BYTES_PER_FRAME;
         if (frames <= 0 || rate < 8000 || rate > 384000 || Files.size(raw) != dataBytes || (original != null
                 && Files.size(original) != (long) frames * AudioFormat.FLOAT_FRAME_BYTES) || !id.current()) {
@@ -170,14 +175,15 @@ final class StemCache implements AutoCloseable {
              var reference = original == null ? null : FileChannel.open(original, StandardOpenOption.READ)) {
             var peaks = new float[MixSettings.STEMS];
             var analysis = new LoudnessProfile.Analysis(rate);
-            scan(input, dataBytes, peaks, analysis, reference);
+            scan(input, dataBytes, peaks, analysis, reference, task);
             metadata.putInt(MAGIC).putInt(JEMA_METADATA_VERSION);
             for (float peak : peaks) {
                 metadata.putFloat(peak);
             }
             analysis.result().write(metadata);
         }
-        jema.encode(raw, pending, rate, frames, metadata.array());
+        jema.encode(raw, pending, rate, frames, metadata.array(), task);
+        task.stage("cache");
         long bytes = Files.size(pending);
         if (bytes > limit) {
             throw new IOException("缓存上限不足以保存这首歌");
@@ -292,11 +298,20 @@ final class StemCache implements AutoCloseable {
     }
 
     synchronized void clear(String digest) throws IOException {
+        clear(digest, new PythonEngine.Task(ignored -> {}));
+    }
+
+    synchronized void clear(String digest, PythonEngine.Task task) throws IOException {
         if (!digest.isEmpty() && !digest.matches("[a-f0-9]{64}")) {
             throw new IllegalArgumentException("Invalid source identity");
         }
-        for (Path file : entries()) {
-            if (digest.isEmpty() || digest.equals(CacheFileName.parse(file).digest())) recycle(file);
+        var files = entries().stream()
+                .filter(file -> digest.isEmpty() || digest.equals(CacheFileName.parse(file).digest())).toList();
+        task.measure("recycle", OperationProgress.Unit.FILES, 0, files.size());
+        for (int i = 0; i < files.size(); i++) {
+            task.check();
+            recycle(files.get(i));
+            task.measure("recycle", OperationProgress.Unit.FILES, i + 1, files.size());
         }
     }
 
@@ -346,8 +361,11 @@ final class StemCache implements AutoCloseable {
         return name != null && name.quick();
     }
 
-    private static void scan(FileChannel input, long remaining, float[] peaks,
-                             LoudnessProfile.Analysis analysis, FileChannel original) throws IOException {
+    private static void scan(FileChannel input, long bytes, float[] peaks,
+                             LoudnessProfile.Analysis analysis, FileChannel original, PythonEngine.Task task)
+            throws IOException {
+        long remaining = bytes;
+        task.measure("analyze", OperationProgress.Unit.BYTES, 0, bytes);
         var chunk = ordered(CHUNK_BYTES);
         var source = original == null ? null : ordered(CHUNK_BYTES / FLOATS_PER_FRAME * 2);
         while (remaining > 0) {
@@ -373,6 +391,7 @@ final class StemCache implements AutoCloseable {
                 analysis.accept(chunk, offset, source, offset / FLOATS_PER_FRAME * 2);
             }
             remaining -= size;
+            task.measure("analyze", OperationProgress.Unit.BYTES, bytes - remaining, bytes);
         }
     }
 

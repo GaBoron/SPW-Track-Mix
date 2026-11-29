@@ -12,7 +12,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Optional;
-import java.util.function.DoubleConsumer;
+import java.util.function.BiConsumer;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
@@ -106,7 +106,7 @@ final class BassLibrary {
         }
     }
 
-    AudioFormat decode(Path source, Path output, DoubleConsumer progress) throws IOException {
+    AudioFormat decode(Path source, Path output, BiConsumer<Long, Long> progress) throws IOException {
         try (var arena = Arena.ofConfined()) {
             MemorySegment name = arena.allocateFrom(source.toString(), StandardCharsets.UTF_16LE);
             int stream = (int) openFile.invokeExact(0, name, 0L, 0L,
@@ -135,13 +135,13 @@ final class BassLibrary {
         }
     }
 
-    private void writeDecoded(int stream, AudioFormat format, Path output, Arena arena, DoubleConsumer progress)
+    private void writeDecoded(int stream, AudioFormat format, Path output, Arena arena, BiConsumer<Long, Long> progress)
             throws Throwable {
         long size = (long) format.frames() * format.frameBytes();
         MemorySegment block = arena.allocate(256 * 1024, Float.BYTES);
         try (var file = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             long done = 0;
-            int lastPercent = -1;
+            progress.accept(0L, size);
             while (done < size) {
                 StemCache.checkInterrupted();
                 int request = (int) Math.min(block.byteSize(), size - done);
@@ -154,11 +154,7 @@ final class BassLibrary {
                     file.write(data);
                 }
                 done += bytes;
-                int percent = (int) (done * 100 / size);
-                if (percent != lastPercent) {
-                    progress.accept(done / (double) size);
-                    lastPercent = percent;
-                }
+                progress.accept(done, size);
             }
         }
     }
