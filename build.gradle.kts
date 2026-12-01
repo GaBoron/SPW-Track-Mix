@@ -7,8 +7,8 @@ plugins {
     java
     kotlin("jvm") version "2.4.20"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.20"
-    id("org.jetbrains.compose") version "1.12.2"
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("org.jetbrains.compose") version "1.13.0-rc01"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev24"
 }
 
 version = "0.1.1"
@@ -18,9 +18,10 @@ java { toolchain { languageVersion.set(JavaLanguageVersion.of(25)) } }
 kotlin { compilerOptions.jvmTarget.set(JvmTarget.JVM_25) }
 
 dependencies {
-    compileOnly("org.jetbrains.compose.desktop:desktop:1.12.2")
-    implementation("io.github.moriafly:salt-ui:3.0.0-beta03")
-    compileOnly("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev23") { isTransitive = false }
+    // The mixer and its menu share the host's composition, theme and UI classes.
+    compileOnly("org.jetbrains.compose.desktop:desktop:1.13.0-rc01")
+    compileOnly("io.github.moriafly:salt-ui:3.1.0-alpha02")
+    compileOnly("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev24") { isTransitive = false }
     compileOnly("org.pf4j:pf4j:3.12.0")
     compileOnly("net.java.dev.jna:jna:5.18.1")
     testRuntimeOnly("net.java.dev.jna:jna:5.18.1")
@@ -29,17 +30,6 @@ dependencies {
 
 configurations.runtimeClasspath {
     exclude(group = "org.jetbrains.kotlin")
-    exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
-    exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
-    exclude(group = "org.jetbrains.skiko")
-    exclude(group = "androidx.lifecycle")
-    exclude(group = "org.jetbrains.androidx.lifecycle")
-    exclude(group = "net.java.dev.jna")
-    listOf("animation", "desktop", "foundation", "material", "material3", "runtime", "ui", "components")
-        .forEach { component ->
-            exclude(group = "org.jetbrains.compose.$component")
-            exclude(group = "androidx.compose.$component")
-        }
 }
 
 sourceSets.test { java.setSrcDirs(listOf("test/java")) }

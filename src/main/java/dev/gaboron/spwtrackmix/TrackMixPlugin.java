@@ -14,8 +14,9 @@ import java.util.List;
 
 public final class TrackMixPlugin extends SpwPlugin {
     private static final System.Logger LOG = System.getLogger(TrackMixPlugin.class.getName());
+    private static final String SUPPORTED_SPW_VERSION = "1.20.0";
     private static final String BASS_BINDING = "com.moriafly.bass.BASS";
-    // The local file factory in the Windows Steam 1.19.3 installation.
+    // The local file factory in the Steam host.
     private static final String CREATE_FILE_STREAM = "\u037f";
     private static final String HOST_FILE_DECODER = "com.xuncorp.pisces.bass.impl.\u052a";
     private static final StackWalker STACK = StackWalker.getInstance();
@@ -35,7 +36,7 @@ public final class TrackMixPlugin extends SpwPlugin {
         if (active != null) {
             active.open();
         } else {
-            WorkshopApi.ui().toast("请在 Windows x64 Steam 版 SPW 1.19.3 中启用 Track Mix",
+            WorkshopApi.ui().toast("请在 Windows x64 Steam 版 SPW " + SUPPORTED_SPW_VERSION + " 中启用 Track Mix",
                     WorkshopApi.Ui.ToastType.Warning);
         }
     }
@@ -58,11 +59,11 @@ public final class TrackMixPlugin extends SpwPlugin {
         if (session != null) {
             return;
         }
-        if (!"1.19.3".equals(context.getSpwVersion())
+        if (!SUPPORTED_SPW_VERSION.equals(context.getSpwVersion())
                 || context.getSpwChannel() != Channel.Steam
                 || !System.getProperty("os.name", "").startsWith("Windows")
                 || !"amd64".equals(System.getProperty("os.arch"))) {
-            LOG.log(System.Logger.Level.INFO, "Track Mix supports Steam SPW 1.19.3 on Windows x64");
+            LOG.log(System.Logger.Level.INFO, "Track Mix supports Steam SPW " + SUPPORTED_SPW_VERSION + " on Windows x64");
             return;
         }
 
