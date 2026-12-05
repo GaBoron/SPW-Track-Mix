@@ -23,11 +23,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     val navigation = resolve(loader, "com.xuncorp.voxzen.ui.navigation.AppNavigationKt", "AppNavigation",
         "(Landroidx/compose/runtime/Composer;I)V")
     val navigationCaller = Class.forName("androidx.compose.ui.\u1001", false, loader)
-    private val menuBuilder = resolve(loader, "androidx.compose.ui.\u0f4d", "\u037f",
-        "(Lcom/xuncorp/voxzen/data/entity/Track;Lcom/xuncorp/pisces/PiscesMediaItem;" +
-            "Lcom/xuncorp/voxzen/ui/navigation/Navigator;Ljava/awt/datatransfer/Clipboard;" +
-            "Lcom/xuncorp/voxzen/service/PlaybackLyricsContent;Ljava/lang/String;" +
-            "Landroidx/compose/runtime/State;Lcom/moriafly/salt/ui/popup/PopupMenuScope;)Lkotlin/Unit;")
+    private val menuBuilder = resolveMenuBuilder(loader)
     private var visible by mutableStateOf(false)
     @Volatile private var closed = false
 
@@ -79,6 +75,19 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
         }
         handles.clear()
         failure?.let { throw it }
+    }
+}
+
+private fun resolveMenuBuilder(loader: ClassLoader): Method {
+    val descriptor = "(Lcom/xuncorp/voxzen/data/entity/Track;Lcom/xuncorp/pisces/PiscesMediaItem;" +
+        "Lcom/xuncorp/voxzen/ui/navigation/Navigator;Ljava/awt/datatransfer/Clipboard;" +
+        "Lcom/xuncorp/voxzen/service/PlaybackLyricsContent;Ljava/lang/String;" +
+        "Landroidx/compose/runtime/State;Lcom/moriafly/salt/ui/popup/PopupMenuScope;)Lkotlin/Unit;"
+    // Steam 1.20.0 builds use different obfuscated class names for the same playback menu.
+    try {
+        return resolve(loader, "androidx.compose.ui.\u0f4d", "\u037f", descriptor)
+    } catch (_: ReflectiveOperationException) {
+        return resolve(loader, "androidx.compose.ui.\u0a87", "\u037f", descriptor)
     }
 }
 
