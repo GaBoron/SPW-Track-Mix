@@ -12,6 +12,9 @@ import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.HookHandle
 import com.xuncorp.spw.workshop.api.hook.MethodHook
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
+import java.lang.classfile.ClassFile
+import java.lang.classfile.Opcode
+import java.lang.classfile.instruction.InvokeInstruction
 import java.lang.invoke.MethodType
 import java.lang.reflect.Method
 
@@ -22,7 +25,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     private val handles = ArrayList<HookHandle>(2)
     val navigation = resolve(loader, "com.xuncorp.voxzen.ui.navigation.AppNavigationKt", "AppNavigation",
         "(Landroidx/compose/runtime/Composer;I)V")
-    val navigationCaller = Class.forName("androidx.compose.ui.\u1001", false, loader)
+    val navigationCaller = resolveNavigationCaller(navigation)
     private val menuBuilder = resolveMenuBuilder(loader)
     private var visible by mutableStateOf(false)
     @Volatile private var closed = false
@@ -76,6 +79,29 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
         handles.clear()
         failure?.let { throw it }
     }
+}
+
+private fun resolveNavigationCaller(navigation: Method): Class<*> {
+    val loader = navigation.declaringClass.classLoader
+    val owner = navigation.declaringClass.name.replace('.', '/')
+    val descriptor = MethodType.methodType(navigation.returnType, navigation.parameterTypes).toMethodDescriptorString()
+    val classFile = ClassFile.of()
+    // Steam 1.20.0 uses different callers for AppNavigation on its public and earlier alpha builds.
+    val matches = listOf("androidx.compose.ui.\u01bc", "androidx.compose.ui.\u1001").flatMap { caller ->
+        val resource = caller.replace('.', '/') + ".class"
+        val model = loader.getResourceAsStream(resource)?.use { classFile.parse(it.readAllBytes()) }
+            ?: return@flatMap emptyList()
+        model.methods()
+            .flatMap { it.code().orElse(null)?.elementList().orEmpty() }
+            .filterIsInstance<InvokeInstruction>()
+            .filter {
+                it.opcode() == Opcode.INVOKESTATIC && it.owner().asInternalName() == owner &&
+                    it.name().equalsString(navigation.name) && it.type().equalsString(descriptor)
+            }
+            .map { caller }
+    }
+    check(matches.size == 1) { "无法唯一定位 SPW 播放导航调用（找到 ${matches.size} 处）" }
+    return Class.forName(matches.single(), false, loader)
 }
 
 private fun resolveMenuBuilder(loader: ClassLoader): Method {
