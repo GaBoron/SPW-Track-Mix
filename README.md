@@ -4,11 +4,11 @@ SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台�
 
 ## 安装
 
-- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.19.3**。
+- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.20.0（Workshop API dev24）**。
 - **分离环境**需安装带 Py Launcher 的 **64 位 Python 3.13**。可用 `py -3.13 --version` 检查启动器能否找到 Python。
 - **首次分离**需联网下载约 700 MB 的模型并安装独立推理环境。CUDA 环境还需数 GiB 磁盘空间。环境和模型准备好后，歌曲分离与混音都可离线使用。
 
-从 [GitHub Releases](https://github.com/GaBoron/SPW-Track-Mix/releases/latest) 下载 `.spmod`，也可从[源码构建](#源码构建)取得安装包。在 SPW 的「创意工坊 → 模组管理 → 导入模组」中选择该文件。启用时允许类转换（`CLASS_TRANSFORM`）和曲库读取（`LIBRARY_READ`），以接入播放链路和获取当前曲目。[SPW 模组安装说明](https://saltplayer.com/workshop/usage)
+按[源码构建](#源码构建)取得 dev24 对应的 `.spmod`。在 SPW 的「创意工坊 → 模组管理 → 导入模组」中选择该文件。启用时允许类转换（`CLASS_TRANSFORM`）和曲库读取（`LIBRARY_READ`），以接入播放链路和获取当前曲目。[SPW 模组安装说明](https://saltplayer.com/workshop/usage)
 
 如果当前网络无法自动下载模型，可在能访问模型源的设备上下载这两个文件，再拷到 `%LOCALAPPDATA%\SPW Track Mix\models`。再次分离时，插件会校验这两个文件。首次安装推理环境还需访问 PyPI 和 PyTorch 下载站。
 
@@ -58,7 +58,7 @@ SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台�
 
 ## 依赖与模型
 
-- SPW Workshop API 和 SaltUI 采用 Apache-2.0。插件包带有 SaltUI 组件及其 Apache-2.0 依赖 Haze、AndroidX 和 JSpecify。音频播放沿用 SPW 提供的 BASS。[SPW Workshop API](https://github.com/Moriafly/spw-workshop-api) · [SaltUI](https://github.com/Moriafly/SaltUI) · [随包附带的许可文本](licenses/Apache-2.0.txt)
+- 插件使用宿主提供的 SPW Workshop API、SaltUI 和 BASS。SPW Workshop API 和 SaltUI 采用 Apache-2.0。[SPW Workshop API](https://github.com/Moriafly/spw-workshop-api) · [SaltUI](https://github.com/Moriafly/SaltUI) · [随包附带的许可文本](licenses/Apache-2.0.txt)
 - 插件包带有 JEMA 1.0.0 编解码器和所需 .NET 运行时，安装插件时即可离线使用音轨缓存。[JEMA](https://github.com/GaBoron/JEMA) · [JEMA 许可](licenses/JEMA-MIT.txt) · [JEMA 依赖声明](https://github.com/GaBoron/JEMA/blob/v1.0.0/THIRD-PARTY-NOTICES.md)
 - 首次分离会安装 Audio Separator、PyTorch 及其运行依赖。[Audio Separator 许可证](https://github.com/nomadkaraoke/python-audio-separator/blob/v0.48.0/LICENSE) · [PyTorch 许可证](https://github.com/pytorch/pytorch/blob/v2.10.0/LICENSE)
 - BS-RoFormer SW Fixed 权重由插件按需下载，模型镜像将权重许可证标为未知。[模型镜像](https://huggingface.co/enerjazzer/BS-ROFO-SW-Fixed)
