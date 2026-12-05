@@ -11,7 +11,7 @@ plugins {
     id("com.xuncorp.spw.workshop") version "0.1.0-dev24"
 }
 
-version = "0.2.0"
+version = "0.2.1"
 
 java { toolchain { languageVersion.set(JavaLanguageVersion.of(25)) } }
 
