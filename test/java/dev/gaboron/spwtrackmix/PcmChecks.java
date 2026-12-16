@@ -78,6 +78,7 @@ final class PcmChecks {
         cacheChecks();
         cacheMigrationChecks();
         playbackSessionChecks();
+        amllNavigationChecks();
         queueChecks();
         progressChecks();
         System.out.println("Mixer, loudness, cached PCM, FFT resets, queued separation, and operation progress verified.");
@@ -461,7 +462,7 @@ final class PcmChecks {
         var cache = (List<?>) server.invoke(name, "render", new Object[]{"fixture", context}, render);
         var buttons = findControl(cache, "id", "cache-actions");
         require(buttons != null && Integer.valueOf(8).equals(buttons.get("gap"))
-                && findControl((List<?>) buttons.get("children"), "action", "backFromCache") != null
+                && findControl((List<?>) buttons.get("children"), "action", "back") != null
                 && findControl((List<?>) buttons.get("children"), "action", "deleteAll") != null,
                 "cache actions must share a row with spacing");
         require(findControl(cache, "text", "2 首 · 已占用 1.5 KiB") != null
@@ -507,10 +508,53 @@ final class PcmChecks {
                 new String[]{"java.lang.String", "long"}) == null, "inactive spectrum must fall back to original PCM");
     }
 
+    private static void amllNavigationChecks() throws Exception {
+        var directory = Files.createTempDirectory("spw-track-mix-panel-").toAbsolutePath().normalize();
+        try (var session = new TrackMixSession(directory, () -> null)) {
+            var cache = Files.createDirectory(directory.resolve("cache"));
+            for (int index = 0; index < 13; index++) {
+                Files.createFile(cache.resolve("9abcdef0-%064x.jema".formatted(index)));
+            }
+            session.start();
+            awaitStorage(session, 13);
+            var panel = new TrackMixPanel(session, new CacheDirectoryActions(session));
+            var context = Map.of("trackId", "", "path", "");
+            var mixer = panel.render("nav", context);
+            require("mixer".equals(mixer.getFirst().get("pageKey")) && findControl(mixer, "action", "quick") == null,
+                    "a non-local source should open the mixer without separation controls");
+            panel.action("nav", context, "settings", 0);
+            panel.action("nav", context, "cacheGiB", 37);
+            panel.action("nav", context, "manageCache", 0);
+            var first = panel.render("nav", context).getFirst();
+            panel.action("nav", context, "nextPage", 0);
+            var second = panel.render("nav", context).getFirst();
+            require("cache".equals(first.get("pageKey")) && "cache".equals(second.get("pageKey"))
+                    && "cache-0".equals(first.get("scrollKey")) && "cache-1".equals(second.get("scrollKey")),
+                    "pagination should reset scrolling without pushing another submenu");
+            panel.action("nav", context, "deleteAll", 0);
+            panel.action("nav", context, "back", 0);
+            var settings = panel.render("nav", context);
+            require("settings".equals(settings.getFirst().get("pageKey"))
+                    && findControl(settings, "action", "back") != null
+                    && Integer.valueOf(37).equals(findControl(settings, "action", "cacheGiB").get("value")),
+                    "returning from cache should preserve the settings draft");
+            panel.action("nav", context, "manageCache", 0);
+            require(findControl(panel.render("nav", context), "action", "confirmCache") == null,
+                    "returning from cache should dismiss a pending deletion");
+            panel.action("nav", context, "back", 0);
+            panel.action("nav", context, "back", 0);
+            require("mixer".equals(panel.render("nav", context).getFirst().get("pageKey"))
+                    && session.options().cacheGiB() != 37, "returning to the mixer should discard the draft");
+        } finally {
+            WindowsRecycle.recycle(directory);
+        }
+    }
+
     private static void awaitStorage(TrackMixSession session, int tracks) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         do {
-            if (session.cacheCatalog().tracks().size() == tracks && session.status().queue().items().isEmpty()) return;
+            var catalog = session.cacheCatalog();
+            if (catalog != null && catalog.tracks().size() == tracks && session.status().queue().items().isEmpty()) return;
             Thread.sleep(10);
         } while (System.nanoTime() < deadline);
         throw new AssertionError("cache maintenance did not finish with " + tracks + " cached tracks");

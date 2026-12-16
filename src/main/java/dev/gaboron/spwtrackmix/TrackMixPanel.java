@@ -93,7 +93,8 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
             description = status.queue().currentQueued() ? "已加入分离队列" : "这首歌尚未分离";
         }
         summary.add(node("text", "description", "text", description, "muted", true, "lines", 2));
-        controls.add(node("column", "summary", "scrollKey", "mixer", "padding", 12, "gap", 4, "children", summary));
+        controls.add(node("column", "summary", "pageKey", "mixer", "scrollKey", "mixer",
+                "padding", 12, "gap", 4, "children", summary));
         if (track != null && status.canSeparate()) {
             controls.add(button("separate", "标准分离", true));
         }
@@ -163,7 +164,10 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
     private void settings(List<Map<String, Object>> controls, SettingsDraft draft, TrackMixSession.Status status,
                           int openedAfter) {
         var options = draft.options;
-        controls.add(pageHeading("settings", "混音设置", "back", "返回调音台"));
+        controls.add(node("row", "heading", "pageKey", "settings", "scrollKey", "settings",
+                "padding", 12, "gap", 6, "children", List.of(
+                        node("text", "title", "text", "混音设置", "size", 17, "emphasis", true, "fill", true),
+                        chip("back", "返回调音台", false, true))));
         boolean idle = status.queue().items().isEmpty();
         boolean modelPresent = status.modelBytes() > 0;
         String modelState = status.modelReady() ? "已下载" : modelPresent ? "未就绪" : "首次分离时下载";
@@ -209,11 +213,11 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         boolean confirmAll = "".equals(draft.removeDigest);
         String total = catalog == null ? "正在读取缓存" : !catalog.error().isBlank() ? catalog.error()
                 : tracks.isEmpty() ? "暂无缓存，已占用 0 B" : tracks.size() + " 首 · 已占用 " + formatSize(catalog.bytes());
-        controls.add(node("column", "heading", "scrollKey", "cache-" + draft.cachePage,
+        controls.add(node("column", "heading", "pageKey", "cache", "scrollKey", "cache-" + draft.cachePage,
                 "padding", 12, "gap", 8, "children", List.of(
                         group("row", "cache-actions", 0, 8, List.of(
                                 node("text", "title", "text", "管理缓存", "size", 17, "emphasis", true, "fill", true),
-                                chip("backFromCache", "返回设置", false, true),
+                                chip("back", "返回设置", false, true),
                                 chip("deleteAll", "清空", false, idle && !confirmAll && !tracks.isEmpty()
                                         && catalog.error().isBlank()))),
                         text("total", total, true))));
@@ -251,12 +255,6 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
                     chip("previousPage", "上一页", false, draft.cachePage > 0),
                     chip("nextPage", "下一页", false, draft.cachePage < lastPage))));
         }
-    }
-
-    private static Map<String, Object> pageHeading(String page, String title, String back, String label) {
-        return node("row", "heading", "scrollKey", page, "padding", 12, "gap", 6, "children", List.of(
-                node("text", "title", "text", title, "size", 17, "emphasis", true, "fill", true),
-                chip(back, label, false, true)));
     }
 
     private static Map<String, Object> confirmation(String question, String confirm, String cancel, boolean enabled) {
@@ -370,7 +368,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         var catalog = session.cacheCatalog();
         var tracks = catalog == null || !catalog.error().isBlank() ? List.<StemCache.CachedTrack>of() : catalog.tracks();
         switch (action) {
-            case "backFromCache" -> {
+            case "back", "backFromCache" -> {
                 draft.manageCache = false;
                 draft.removeDigest = null;
             }
