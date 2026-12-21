@@ -92,6 +92,7 @@ spmod {
     PluginVersion = project.version.toString()
     PluginDescription = "本地 AI 六轨音源分离与 SPW 实时混音"
     PluginHasConfig = true
+    PluginOpenSourceUrl = "https://github.com/GaBoron/SPW-Track-Mix"
     PluginPermissions = listOf(
         com.xuncorp.spw.workshop.gradle.PluginPermission.CLASS_TRANSFORM,
         com.xuncorp.spw.workshop.gradle.PluginPermission.LIBRARY_READ
