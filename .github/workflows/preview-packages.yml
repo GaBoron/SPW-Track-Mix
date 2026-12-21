@@ -34,8 +34,8 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Run repository checks and build plugin
-        run: .\gradlew.bat --no-daemon --console=plain check plugin
+      - name: Build the plugin
+        run: .\gradlew.bat --no-daemon --console=plain plugin
 
       - name: Name preview package
         if: github.event_name != 'pull_request'
@@ -71,3 +71,11 @@ jobs:
           "### Windows x64 preview" >> $env:GITHUB_STEP_SUMMARY
           "[$env:ARTIFACT_NAME]($env:ARTIFACT_URL)" >> $env:GITHUB_STEP_SUMMARY
           "Commit: $env:GITHUB_SHA. GitHub sign-in is required. The download expires after 14 days. This is not a Release." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Run repository checks
+        run: |
+          # Recycle Bin checks require a canonical local path, not the runner's aliased TEMP.
+          $scratch = "${env:SystemDrive}\spw-track-mix-checks-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          $env:JDK_JAVA_OPTIONS = "-Djava.io.tmpdir=$scratch"
+          .\gradlew.bat --no-daemon --console=plain check
