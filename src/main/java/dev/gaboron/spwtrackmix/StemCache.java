@@ -36,6 +36,7 @@ final class StemCache implements AutoCloseable {
     private volatile Path root;
     private final Recycler recycler;
     private final JemaCodec jema;
+    private final HashMap<String, Integer> pinnedDigests = new HashMap<>();
 
     @FunctionalInterface
     interface Recycler {
@@ -394,6 +395,27 @@ final class StemCache implements AutoCloseable {
         }
     }
 
+    synchronized void pinDigest(String digest) {
+        if (digest != null && !digest.isEmpty()) {
+            pinnedDigests.merge(digest, 1, Integer::sum);
+        }
+    }
+
+    synchronized void unpinDigest(String digest) {
+        if (digest == null || digest.isEmpty()) {
+            return;
+        }
+        pinnedDigests.computeIfPresent(digest, (ignored, count) -> count <= 1 ? null : count - 1);
+    }
+
+    private boolean isPinned(Path file) {
+        if (pinnedDigests.isEmpty()) {
+            return false;
+        }
+        var name = CacheFileName.parse(file);
+        return name != null && pinnedDigests.containsKey(name.digest());
+    }
+
     synchronized void evict(long limit, Path keep) throws IOException {
         evictExcept(limit, keep == null ? Set.of() : Set.of(keep));
     }
@@ -410,6 +432,9 @@ final class StemCache implements AutoCloseable {
         for (Path file : files) {
             if (total <= limit) {
                 break;
+            }
+            if (isPinned(file)) {
+                continue;
             }
             long size = Files.size(file);
             recycle(file);

@@ -222,6 +222,21 @@ final class PcmChecks {
             TrackMixOptions.DEFAULT.withExportDirectory(exportDir).write(optionsFile);
             require(exportDir.equals(TrackMixOptions.read(optionsFile).exportDirectory()),
                     "exportDirectory did not persist");
+
+            // Failed final move must still delete the temporary .pending file.
+            Path blockedTarget = Files.createDirectory(temp.resolve("locked-target"));
+            Files.writeString(blockedTarget.resolve("occupied"), "keep");
+            try (var writer = new FlacWriter(blockedTarget, 48000, shortFrames, "Blocked")) {
+                writer.writeFrames(shortPcm, shortFrames);
+                writer.finish();
+                throw new AssertionError("FLAC publish should fail when target is a non-empty directory");
+            } catch (IOException expected) {
+                // Expected failure during Files.move.
+            }
+            try (var entries = Files.list(temp)) {
+                require(entries.noneMatch(p -> p.getFileName().toString().startsWith(".trackmix-export-")),
+                        "failed FLAC export left behind a .pending file");
+            }
         } finally {
             try (var stream = Files.walk(temp)) {
                 stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
@@ -584,6 +599,35 @@ final class PcmChecks {
             var second = cache.publish(otherIdentity, 48000, cacheFrames, raw, null, directory, size, false);
             require(cache.size() == size && cache.lookup(identity) == null && Files.isRegularFile(oldPath),
                     "eviction did not drop the older JEMA while leaving unsupported files alone");
+
+            // Pinned digests survive eviction until unpinned, and reference counts stack cleanly.
+            cache.pinDigest(otherIdentity.digest());
+            cache.pinDigest(otherIdentity.digest());
+            cache.evict(0, null);
+            require(Files.isRegularFile(second.path()), "pinned cache entry was evicted");
+            cache.unpinDigest(otherIdentity.digest());
+            cache.evict(0, null);
+            require(Files.isRegularFile(second.path()), "still-pinned cache entry was evicted after one release");
+
+            // Moving the cache root resolves the migrated entry even when the old path differs.
+            Path migratedRoot = Files.createDirectory(directory.resolve("migrated-cache"));
+            Path migratedFile = migratedRoot.resolve(second.path().getFileName());
+            Files.copy(second.path(), migratedFile);
+            cache.changeRoot(migratedRoot);
+            cache.unpinDigest(otherIdentity.digest());
+            var oldRequest = new TrackMixSession.ExportRequest(
+                    new TrackMixSession.Track(other, "Other", "id-other"),
+                    otherIdentity, second, MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS),
+                    directory, "Other - 仅人声.flac");
+            var resolved = TrackMixSession.resolveExportEntry(cache, oldRequest);
+            require(migratedRoot.equals(resolved.path().getParent())
+                            && otherIdentity.digest().equals(CacheFileName.parse(resolved.path()).digest())
+                            && resolved.rate() == 48000 && resolved.frames() == cacheFrames,
+                    "export did not resolve the migrated cache entry");
+            cache.evict(0, null);
+            require(!Files.exists(resolved.path()) && Files.isRegularFile(second.path()),
+                    "unpinned entry was not eligible for eviction after release");
+            cache.changeRoot(cacheDir);
             bytes = Files.readAllBytes(second.path());
             // The revision 1 header and six channel-count fields occupy the first 60 bytes.
             bytes[60] ^= 1;
@@ -953,6 +997,7 @@ final class PcmChecks {
             require(jobs.snapshot("a").notice().isEmpty(), "a job notice outlived its display duration");
 
             var exportResult = new AtomicReference<TrackMixJobs.Result>();
+            var cleanupCalls = new AtomicLong();
             require(jobs.export("Export song", task -> {
                 task.measure("export-flac", OperationProgress.Unit.BYTES, 512, 1024);
                 var snap = jobs.snapshot("a");
@@ -961,10 +1006,27 @@ final class PcmChecks {
                         && snap.items().getFirst().progress().label().startsWith("导出 FLAC 50%"),
                         "export job snapshot mismatch");
                 return "已导出 mix.flac";
-            }, exportResult::set), "export job was not queued");
+            }, exportResult::set, cleanupCalls::incrementAndGet), "export job was not queued");
             work.removeFirst().run();
             require(exportResult.get() != null && exportResult.get().success()
-                    && exportResult.get().message().equals("已导出 mix.flac"), "export job callback mismatch");
+                    && exportResult.get().message().equals("已导出 mix.flac")
+                    && cleanupCalls.get() == 1, "export job callback or cleanup mismatch");
+
+            // Active blocker + queued export cancelled before running must still invoke cleanup.
+            jobs.separate("Blocker", "blocker", false, task -> "done");
+            require(jobs.export("Cancelled export", task -> {
+                throw new AssertionError("cancelled export ran");
+            }, null, cleanupCalls::incrementAndGet), "queued export was rejected");
+            int queuedExportId = jobs.snapshot(null).items().getLast().id();
+            jobs.cancel(queuedExportId);
+            require(cleanupCalls.get() == 2, "queued export cancellation did not run cleanup");
+
+            // Closing the queue must invoke cleanup for remaining waiting exports.
+            require(jobs.export("Closed export", task -> {
+                throw new AssertionError("closed export ran");
+            }, null, cleanupCalls::incrementAndGet), "second queued export was rejected");
+            jobs.close();
+            require(cleanupCalls.get() == 3, "closing the queue did not release waiting export cleanup");
         }
     }
 

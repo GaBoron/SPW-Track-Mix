@@ -132,13 +132,13 @@ final class FlacWriter implements AutoCloseable {
         writeAt(ByteBuffer.wrap(md5.digest()), MD5_OFFSET);
         channel.force(false);
         channel.close();
-        finished = true;
-        closed = true;
         try {
             Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException fallback) {
             Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
         }
+        finished = true;
+        closed = true;
     }
 
     @Override

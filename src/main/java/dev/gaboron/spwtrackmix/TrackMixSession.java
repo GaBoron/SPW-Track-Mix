@@ -47,7 +47,7 @@ final class TrackMixSession implements AutoCloseable {
         }
     }
 
-    record ExportRequest(Track track, StemCache.Entry entry, MixSettings mix,
+    record ExportRequest(Track track, StemCache.Identity identity, StemCache.Entry entry, MixSettings mix,
                          Path defaultDirectory, String defaultFileName) {}
 
     record CacheCatalog(List<StemCache.CachedTrack> tracks, long bytes, String error) {}
@@ -287,7 +287,7 @@ final class TrackMixSession implements AutoCloseable {
             MixSettings mix = playback.mix;
             String fileName = CacheFileName.sanitizeTitle(selected.track.title, "track-mix")
                     + " - " + mix.exportLabel() + ".flac";
-            return new ExportRequest(selected.track, selected.entry, mix, initial, fileName);
+            return new ExportRequest(selected.track, selected.identity, selected.entry, mix, initial, fileName);
         }
     }
 
@@ -296,7 +296,22 @@ final class TrackMixSession implements AutoCloseable {
             return false;
         }
         Path target = destination.toAbsolutePath().normalize();
-        return jobs.export(request.track.title, task -> exportFlac(request, target, task), finished);
+        String digest = !request.mix.original() && request.identity != null ? request.identity.digest() : null;
+        if (digest != null) {
+            cache.pinDigest(digest);
+        }
+        boolean queued = false;
+        try {
+            queued = jobs.export(request.track.title,
+                    task -> exportFlac(request, target, task),
+                    finished,
+                    digest == null ? null : () -> cache.unpinDigest(digest));
+            return queued;
+        } finally {
+            if (!queued && digest != null) {
+                cache.unpinDigest(digest);
+            }
+        }
     }
 
     void rememberExportDirectory(Path directory) {
@@ -320,10 +335,26 @@ final class TrackMixSession implements AutoCloseable {
         if (request.mix.original()) {
             exportOriginalToFlac(request.track, target, task);
         } else {
-            exportStemsToFlac(cache, request.entry, request.mix, request.track.title, target, task);
+            StemCache.Entry entry = resolveExportEntry(cache, request);
+            exportStemsToFlac(cache, entry, request.mix, request.track.title, target, task);
         }
         rememberExportDirectory(parent);
         return "已导出 " + target.getFileName();
+    }
+
+    static StemCache.Entry resolveExportEntry(StemCache cache, ExportRequest request) throws IOException {
+        if (request.identity != null) {
+            StemCache.Entry resolved = cache.lookup(request.identity, request.track.title);
+            if (resolved == null) {
+                throw new IOException("当前歌曲的音轨缓存已不存在，请重新分离后再导出");
+            }
+            return resolved;
+        }
+        if (request.entry != null && Files.isRegularFile(request.entry.path())
+                && cache.root().equals(request.entry.path().getParent())) {
+            return request.entry;
+        }
+        throw new IOException("当前歌曲的音轨缓存已不存在，请重新分离后再导出");
     }
 
     private void exportOriginalToFlac(Track track, Path target, PythonEngine.Task task) throws IOException {
