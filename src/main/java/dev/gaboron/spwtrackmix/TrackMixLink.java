@@ -24,14 +24,14 @@ public final class TrackMixLink implements AutoCloseable {
     }
 
     TrackMixLink(TrackMixSession session) {
-        this(session, new CacheDirectoryActions(session));
+        this(session, new CacheDirectoryActions(session), new MixExportActions(session));
     }
 
-    TrackMixLink(TrackMixSession session, CacheDirectoryActions cacheDirectories) {
+    TrackMixLink(TrackMixSession session, CacheDirectoryActions cacheDirectories, MixExportActions exportActions) {
         try {
             server.registerMBean(new StandardMBean(new Controls(session), Mixer.class, false), MIXER);
             try {
-                extensions = new AmllPlayerRegistration(server, session, cacheDirectories);
+                extensions = new AmllPlayerRegistration(server, session, cacheDirectories, exportActions);
             } catch (JMException | RuntimeException error) {
                 try {
                     server.unregisterMBean(MIXER);

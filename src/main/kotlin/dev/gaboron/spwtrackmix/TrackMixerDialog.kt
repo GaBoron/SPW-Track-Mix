@@ -60,14 +60,16 @@ private val trackNames = listOf("人声", "鼓组", "贝斯", "吉他", "钢琴"
 private val presetNames = listOf("原曲", "纯伴奏", "仅人声", "自定义")
 
 @Composable
-internal fun TrackMixerDialog(session: TrackMixSession, cacheDirectories: CacheDirectoryActions, dismiss: () -> Unit) {
+internal fun TrackMixerDialog(session: TrackMixSession, cacheDirectories: CacheDirectoryActions,
+                              exportActions: MixExportActions, dismiss: () -> Unit) {
     BasicAdaptiveDialog(dismiss, AdaptiveDialogSize.Max) {
-        TrackMixerContent(session, cacheDirectories, dismiss)
+        TrackMixerContent(session, cacheDirectories, exportActions, dismiss)
     }
 }
 
 @Composable
-private fun TrackMixerContent(session: TrackMixSession, cacheDirectories: CacheDirectoryActions, dismiss: () -> Unit) {
+private fun TrackMixerContent(session: TrackMixSession, cacheDirectories: CacheDirectoryActions,
+                              exportActions: MixExportActions, dismiss: () -> Unit) {
     var state by remember { mutableStateOf(session.status()) }
     val openedAfter = remember { state.queue().noticeId() }
     var options by remember { mutableStateOf(session.options()) }
@@ -89,9 +91,14 @@ private fun TrackMixerContent(session: TrackMixSession, cacheDirectories: CacheD
             .verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(if (manage) "模型和缓存" else "六轨混音", Modifier.weight(1f),
                 style = SaltTheme.textStyles.largeTitle)
+            if (!manage) {
+                Button(onClick = { state.selection()?.track()?.let(exportActions::chooseAndExport) },
+                    text = "导出", enabled = state.canExport(), appearance = ButtonAppearance.Subtle,
+                    size = ControlSize.Small)
+            }
             Button(onClick = { if (manage) manage = false else dismiss() },
                 text = if (manage) "返回" else "关闭", appearance = ButtonAppearance.Plain,
                 size = ControlSize.Small)
@@ -200,6 +207,7 @@ private fun SeparationQueue(queue: TrackMixJobs.Snapshot, openedAfter: Int, canc
             val kind = when (job.kind()) {
                 TrackMixJobs.Kind.STANDARD -> "标准分离"
                 TrackMixJobs.Kind.QUICK -> "快速分离"
+                TrackMixJobs.Kind.EXPORT -> "导出 FLAC"
                 else -> ""
             }
             val progress = when {

@@ -41,7 +41,14 @@ final class TrackMixSession implements AutoCloseable {
         boolean canQuickSeparate() {
             return canSeparate() && selection.entry == null;
         }
+
+        boolean canExport() {
+            return selection != null && selection.entry != null;
+        }
     }
+
+    record ExportRequest(Track track, StemCache.Entry entry, MixSettings mix,
+                         Path defaultDirectory, String defaultFileName) {}
 
     record CacheCatalog(List<StemCache.CachedTrack> tracks, long bytes, String error) {}
 
@@ -256,10 +263,139 @@ final class TrackMixSession implements AutoCloseable {
         boolean changedLimit;
         synchronized (configurationLock) {
             changedLimit = options.cacheGiB() != limit;
-            options = new TrackMixOptions(limit, quality, cpu, fp16, options.cacheParent());
+            options = new TrackMixOptions(limit, quality, cpu, fp16, options.cacheParent(), options.exportDirectory());
         }
         if (changedLimit) {
             worker.execute(this::enforceLimit);
+        }
+    }
+
+    ExportRequest prepareExport(Track expected) {
+        synchronized (playbackLock) {
+            Selection before = playback.selection;
+            Selection selected = refreshSelection();
+            if (before == null || selected == null || selected.entry == null
+                    || !before.track.sameSource(selected.track)
+                    || (expected != null && !selected.track.sameSource(expected))) {
+                return null;
+            }
+            Path savedDir = options.exportDirectory();
+            Path initial = savedDir != null && Files.isDirectory(savedDir) ? savedDir : selected.track.path.getParent();
+            if (initial != null && !Files.isDirectory(initial)) {
+                initial = null;
+            }
+            MixSettings mix = playback.mix;
+            String fileName = CacheFileName.sanitizeTitle(selected.track.title, "track-mix")
+                    + " - " + mix.exportLabel() + ".flac";
+            return new ExportRequest(selected.track, selected.entry, mix, initial, fileName);
+        }
+    }
+
+    boolean exportMix(ExportRequest request, Path destination, Consumer<TrackMixJobs.Result> finished) {
+        if (closed || request == null || destination == null) {
+            return false;
+        }
+        Path target = destination.toAbsolutePath().normalize();
+        return jobs.export(request.track.title, task -> exportFlac(request, target, task), finished);
+    }
+
+    void rememberExportDirectory(Path directory) {
+        if (directory == null || !directory.isAbsolute() || !Files.isDirectory(directory)) {
+            return;
+        }
+        Path normalized = directory.normalize();
+        synchronized (configurationLock) {
+            if (!normalized.equals(options.exportDirectory())) {
+                options = options.withExportDirectory(normalized);
+            }
+        }
+    }
+
+    private String exportFlac(ExportRequest request, Path target, PythonEngine.Task task)
+            throws IOException {
+        Path parent = target.getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            throw new IOException("导出目录不存在");
+        }
+        if (request.mix.original()) {
+            exportOriginalToFlac(request.track, target, task);
+        } else {
+            exportStemsToFlac(cache, request.entry, request.mix, request.track.title, target, task);
+        }
+        rememberExportDirectory(parent);
+        return "已导出 " + target.getFileName();
+    }
+
+    private void exportOriginalToFlac(Track track, Path target, PythonEngine.Task task) throws IOException {
+        Path stagingParent = cache.root().resolve("jobs");
+        Files.createDirectories(stagingParent);
+        Path staging = Files.createTempDirectory(stagingParent, "export-");
+        Path tempPcm = staging.resolve("source.f32");
+        try {
+            var decoder = bass();
+            task.stage("decode-prepare");
+            var decoded = decoder.decode(track.path, tempPcm,
+                    (completed, total) -> task.measure("decode", OperationProgress.Unit.BYTES, completed, total));
+            task.check();
+            AudioFormat format = decoded.format();
+            long totalBytes = (long) format.frames() * AudioFormat.FLOAT_FRAME_BYTES;
+            var chunkBuffer = java.nio.ByteBuffer.allocate(FlacWriter.BLOCK_SIZE * AudioFormat.FLOAT_FRAME_BYTES)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            var stereo = new float[FlacWriter.BLOCK_SIZE * 2];
+            long doneBytes = 0;
+            try (var input = java.nio.channels.FileChannel.open(tempPcm, java.nio.file.StandardOpenOption.READ);
+                 var flac = new FlacWriter(target, format.rate(), format.frames(), track.title)) {
+                task.measure("export-flac", OperationProgress.Unit.BYTES, 0, totalBytes);
+                int remaining = format.frames();
+                while (remaining > 0) {
+                    task.check();
+                    int frames = Math.min(FlacWriter.BLOCK_SIZE, remaining);
+                    int bytes = frames * AudioFormat.FLOAT_FRAME_BYTES;
+                    chunkBuffer.clear().limit(bytes);
+                    while (chunkBuffer.hasRemaining()) {
+                        if (input.read(chunkBuffer) < 0) {
+                            throw new IOException("源音频解码数据不完整");
+                        }
+                    }
+                    chunkBuffer.flip();
+                    chunkBuffer.asFloatBuffer().get(stereo, 0, frames * 2);
+                    flac.writeFrames(stereo, frames);
+                    remaining -= frames;
+                    doneBytes += bytes;
+                    task.measure("export-flac", OperationProgress.Unit.BYTES, doneBytes, totalBytes);
+                }
+                flac.finish();
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(tempPcm);
+                Files.deleteIfExists(staging);
+            } catch (IOException ignored) {
+                LOG.log(System.Logger.Level.WARNING, "Could not remove temporary export staging " + staging, ignored);
+            }
+        }
+    }
+
+    static void exportStemsToFlac(StemCache cache, StemCache.Entry entry, MixSettings mix,
+                                  String title, Path target, PythonEngine.Task task) throws IOException {
+        int totalFrames = entry.frames();
+        int chunk = Math.min(StemCache.MAX_WINDOW_FRAMES, 65_536);
+        long totalBytes = (long) totalFrames * AudioFormat.FLOAT_FRAME_BYTES;
+        var renderer = new RealtimeStemMixer.Offline(entry, mix);
+        var stereo = new float[chunk * 2];
+        long doneBytes = 0;
+        try (var flac = new FlacWriter(target, entry.rate(), totalFrames, title)) {
+            task.measure("export-flac", OperationProgress.Unit.BYTES, 0, totalBytes);
+            for (int start = 0; start < totalFrames; start += chunk) {
+                task.check();
+                int count = Math.min(chunk, totalFrames - start);
+                var window = cache.readWindow(entry, start, count);
+                renderer.render(window.samples(), count, stereo);
+                flac.writeFrames(stereo, count);
+                doneBytes += (long) count * AudioFormat.FLOAT_FRAME_BYTES;
+                task.measure("export-flac", OperationProgress.Unit.BYTES, doneBytes, totalBytes);
+            }
+            flac.finish();
         }
     }
 

@@ -18,6 +18,14 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
     private static final List<String> PRESETS = List.of("原曲", "纯伴奏", "仅人声", "自定义");
     private static final Map<String, Object> DESCRIPTOR = Map.of(
             "label", "六轨混音", "svg", loadIcon(), "width", 340, "keepOnTrackChange", true);
+    private static final String EXPORT_ICON = """
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v10"/>
+              <path d="m8.5 10.5 3.5 3.5 3.5-3.5"/>
+              <path d="M5 15.5v3a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-3"/>
+            </svg>
+            """;
     private static final String SETTINGS_ICON = """
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
                  stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
@@ -31,11 +39,17 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
 
     private final TrackMixSession session;
     private final CacheDirectoryActions cacheDirectories;
+    private final MixExportActions exportActions;
     private final Map<String, PanelView> views = new HashMap<>();
 
     TrackMixPanel(TrackMixSession session, CacheDirectoryActions cacheDirectories) {
+        this(session, cacheDirectories, new MixExportActions(session));
+    }
+
+    TrackMixPanel(TrackMixSession session, CacheDirectoryActions cacheDirectories, MixExportActions exportActions) {
         this.session = session;
         this.cacheDirectories = cacheDirectories;
+        this.exportActions = exportActions;
     }
 
     @Override
@@ -68,8 +82,11 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
     private static void mixer(List<Map<String, Object>> controls, TrackMixSession.Status status,
                               TrackMixSession.Selection track, boolean local) {
         var summary = new ArrayList<Map<String, Object>>();
+        boolean canExport = track != null && status.canExport();
         summary.add(group("row", "heading", 0, 4, List.of(
                 node("text", "title", "text", "六轨混音", "size", 17, "emphasis", true, "fill", true),
+                node("button", "export", "action", "export", "text", "导出", "style", "chip",
+                        "svg", EXPORT_ICON, "enabled", canExport),
                 node("button", "settings", "action", "settings", "text", "设置", "style", "chip",
                         "svg", SETTINGS_ICON))));
         if (track != null) {
@@ -137,6 +154,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
                 String kind = switch (job.kind()) {
                     case QUICK -> "快速分离";
                     case STANDARD -> "标准分离";
+                    case EXPORT -> "导出 FLAC";
                     case MAINTENANCE -> "";
                 };
                 String progress = job.cancelling() ? "正在取消"
@@ -295,7 +313,9 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
             return;
         }
         if (track == null) return;
-        if (action.equals("separate") && status.canSeparate()) {
+        if (action.equals("export") && status.canExport()) {
+            exportActions.chooseAndExport(track.track());
+        } else if (action.equals("separate") && status.canSeparate()) {
             session.separate(track.track(), false);
         } else if (action.equals("quick") && status.canQuickSeparate()) {
             session.separate(track.track(), true);

@@ -21,6 +21,7 @@ import java.lang.reflect.Method
 /** Exact UI bindings for the same Steam host build as the PCM hook. */
 internal class TrackMixHostUi(private val session: TrackMixSession) : AutoCloseable {
     val cacheDirectories = CacheDirectoryActions(session)
+    val exportActions = MixExportActions(session)
     private val loader = WorkshopApi::class.java.classLoader
     private val handles = ArrayList<HookHandle>(2)
     val navigation = resolve(loader, "com.xuncorp.voxzen.ui.navigation.AppNavigationKt", "AppNavigation",
@@ -38,7 +39,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
                 navigationCaller.name, parameterTypes = emptyList()
             ) {
                 if (visible && !closed) {
-                    TrackMixerDialog(session, cacheDirectories) { visible = false }
+                    TrackMixerDialog(session, cacheDirectories, exportActions) { visible = false }
                 }
             }
             handles += installNativeMenu()
@@ -68,6 +69,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     override fun close() {
         closed = true
         visible = false
+        exportActions.close()
         cacheDirectories.close()
         var failure: Throwable? = null
         handles.asReversed().forEach { handle ->

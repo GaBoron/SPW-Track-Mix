@@ -27,10 +27,11 @@ public final class AmllPlayerRegistration implements AutoCloseable {
     private final ObjectName panel = ObjectName.getInstance(DOMAIN + "type=PlayerPanel" + PROVIDER);
     private final ObjectName spectrum = ObjectName.getInstance(DOMAIN + "type=SpectrumSource" + PROVIDER);
 
-    AmllPlayerRegistration(MBeanServer server, TrackMixSession session, CacheDirectoryActions cacheDirectories)
+    AmllPlayerRegistration(MBeanServer server, TrackMixSession session, CacheDirectoryActions cacheDirectories,
+                           MixExportActions exportActions)
             throws JMException {
         this.server = server;
-        server.registerMBean(new StandardMBean(new TrackMixPanel(session, cacheDirectories), Panel.class), panel);
+        server.registerMBean(new StandardMBean(new TrackMixPanel(session, cacheDirectories, exportActions), Panel.class), panel);
         try {
             SpectrumSource reader = session::spectrum;
             server.registerMBean(new StandardMBean(reader, SpectrumSource.class), spectrum);

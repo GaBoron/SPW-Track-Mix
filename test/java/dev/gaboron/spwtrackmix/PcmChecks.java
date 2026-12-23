@@ -73,6 +73,8 @@ final class PcmChecks {
             require(buffer.getAtIndex(FLOAT, 998) == SOURCE, "default custom mix must be untouched");
         }
         mixerControlChecks();
+        offlineMixerChecks();
+        flacChecks();
         loudnessChecks();
         spectrumChecks();
         cacheChecks();
@@ -81,7 +83,7 @@ final class PcmChecks {
         amllNavigationChecks();
         queueChecks();
         progressChecks();
-        System.out.println("Mixer, loudness, cached PCM, FFT resets, queued separation, and operation progress verified.");
+        System.out.println("Mixer, FLAC export, loudness, cached PCM, FFT resets, queued separation, and operation progress verified.");
     }
 
     private static void mixerControlChecks() {
@@ -122,6 +124,330 @@ final class PcmChecks {
         require(vocals.soloMask() == 1 && vocals.effectiveVolume(0) == 100 && vocals.effectiveVolume(1) == 0,
                 "vocal controls must reflect the preset");
         require(vocals.withSolo(0).original(), "clearing the vocal solo at unity must restore the original");
+
+        require("原曲".equals(MixSettings.DEFAULT.exportLabel())
+                        && "纯伴奏".equals(MixSettings.DEFAULT.withPreset(MixSettings.Preset.INSTRUMENTAL).exportLabel())
+                        && "仅人声".equals(MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS).exportLabel())
+                        && "原曲".equals(MixSettings.DEFAULT.withPreset(MixSettings.Preset.CUSTOM).exportLabel())
+                        && "混音".equals(custom.exportLabel()),
+                "unexpected export labels for mix presets");
+    }
+
+    private static void offlineMixerChecks() {
+        int frames = 64;
+        var stems = new float[frames * StemCache.FLOATS_PER_FRAME];
+        for (int frame = 0; frame < frames; frame++) {
+            for (int lane = 0; lane < MixSettings.STEMS; lane++) {
+                int start = frame * StemCache.FLOATS_PER_FRAME + lane * 2;
+                stems[start] = 0.05f * (lane + 1);
+                stems[start + 1] = -stems[start];
+            }
+        }
+        var entry = new StemCache.Entry(Path.of("fixture"), 48000, frames,
+                new float[]{0.05f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f}, null, false);
+        var custom = MixSettings.DEFAULT.withVolume(1, 125).withSolo(0).withSolo(1).withMuted(0);
+        var out = new float[frames * 2];
+        new RealtimeStemMixer.Offline(entry, custom).render(stems, frames, out);
+        near(out[0], 0.125f, "offline mix must not fade in at frame 0");
+        near(out[1], -0.125f, "offline mix preserves stereo");
+
+        var hot = MixSettings.DEFAULT.withPreset(MixSettings.Preset.INSTRUMENTAL);
+        new RealtimeStemMixer.Offline(entry, hot).render(stems, frames, out);
+        near(out[0], RealtimeStemMixer.PEAK_CEILING, "offline mix applies peak ceiling");
+        near(out[1], -RealtimeStemMixer.PEAK_CEILING, "offline mix limits stereo symmetrically");
+    }
+
+    private static void flacChecks() throws Exception {
+        Path temp = Files.createTempDirectory("spw-track-mix-flac-check-").toAbsolutePath().normalize();
+        try {
+            // Multi-block file: sine wave + constant silence + pseudo-random transient + partial final block (357 frames).
+            int frames = 2 * FlacWriter.BLOCK_SIZE + 357;
+            var pcm = new float[frames * 2];
+            var rng = new java.util.Random(42);
+            for (int i = 0; i < frames; i++) {
+                if (i < FlacWriter.BLOCK_SIZE) {
+                    pcm[i * 2] = (float) (0.45 * Math.sin(2 * Math.PI * 440.0 * i / 48000.0)
+                            + 0.15 * Math.sin(2 * Math.PI * 1320.0 * i / 48000.0));
+                    pcm[i * 2 + 1] = (float) (0.35 * Math.cos(2 * Math.PI * 330.0 * i / 48000.0));
+                } else if (i < FlacWriter.BLOCK_SIZE + 2048) {
+                    pcm[i * 2] = 0.0f;
+                    pcm[i * 2 + 1] = 0.125f;
+                } else if (i < 2 * FlacWriter.BLOCK_SIZE) {
+                    pcm[i * 2] = (rng.nextFloat() * 2f - 1f);
+                    pcm[i * 2 + 1] = i == 2 * FlacWriter.BLOCK_SIZE - 1 ? Float.NaN : (i % 2 == 0 ? 1.25f : -1.25f);
+                } else {
+                    pcm[i * 2] = (float) (0.6 * Math.sin(2 * Math.PI * 880.0 * i / 48000.0));
+                    pcm[i * 2 + 1] = (float) (-0.6 * Math.sin(2 * Math.PI * 880.0 * i / 48000.0));
+                }
+            }
+            Path flacPath = temp.resolve("mix.flac");
+            try (var writer = new FlacWriter(flacPath, 48000, frames, "夜曲 · 现场")) {
+                writer.writeFrames(pcm, 1000);
+                writer.writeFrames(java.util.Arrays.copyOfRange(pcm, 2000, pcm.length), frames - 1000);
+                writer.finish();
+            }
+            verifyFlac(flacPath, 48000, pcm, frames, "夜曲 · 现场");
+
+            // Small single-block file (<= 256 frames) with non-standard sample rate.
+            int shortFrames = 137;
+            var shortPcm = new float[shortFrames * 2];
+            for (int i = 0; i < shortFrames; i++) {
+                shortPcm[i * 2] = (float) Math.sin(2 * Math.PI * i / 17.0) * 0.5f;
+                shortPcm[i * 2 + 1] = -shortPcm[i * 2];
+            }
+            Path shortPath = temp.resolve("short.flac");
+            try (var writer = new FlacWriter(shortPath, 44100, shortFrames, "")) {
+                writer.writeFrames(shortPcm, shortFrames);
+                writer.finish();
+            }
+            verifyFlac(shortPath, 44100, shortPcm, shortFrames, null);
+
+            // Non-standard sample rate fallback (sample rate code 0 = read from STREAMINFO).
+            Path oddPath = temp.resolve("odd.flac");
+            try (var writer = new FlacWriter(oddPath, 12345, shortFrames, "Odd Rate")) {
+                writer.writeFrames(shortPcm, shortFrames);
+                writer.finish();
+            }
+            verifyFlac(oddPath, 12345, shortPcm, shortFrames, "Odd Rate");
+
+            // Verify exportDirectory persistence without affecting defaults.
+            Path optionsFile = temp.resolve("settings.properties");
+            Path exportDir = Files.createDirectory(temp.resolve("exports"));
+            TrackMixOptions.DEFAULT.write(optionsFile);
+            var props = new Properties();
+            try (var in = Files.newInputStream(optionsFile)) {
+                props.load(in);
+            }
+            require(!props.containsKey("exportDirectory"), "default options must not write exportDirectory");
+            TrackMixOptions.DEFAULT.withExportDirectory(exportDir).write(optionsFile);
+            require(exportDir.equals(TrackMixOptions.read(optionsFile).exportDirectory()),
+                    "exportDirectory did not persist");
+        } finally {
+            try (var stream = Files.walk(temp)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static void verifyFlac(Path path, int expectedRate, float[] input, int expectedFrames, String expectedTitle)
+            throws Exception {
+        byte[] file = Files.readAllBytes(path);
+        require(file.length > 42 && file[0] == 'f' && file[1] == 'L' && file[2] == 'a' && file[3] == 'C',
+                "missing fLaC marker");
+        int pos = 4;
+        boolean last = false;
+        int minBlock = 0, maxBlock = 0, minFrame = 0, maxFrame = 0;
+        long totalSamples = 0;
+        byte[] expectedMd5 = new byte[16];
+        String foundTitle = null;
+        while (!last) {
+            int header = file[pos++] & 0xFF;
+            last = (header & 0x80) != 0;
+            int type = header & 0x7F;
+            int len = ((file[pos++] & 0xFF) << 16) | ((file[pos++] & 0xFF) << 8) | (file[pos++] & 0xFF);
+            if (type == 0) {
+                require(len == 34, "invalid STREAMINFO length");
+                var bb = ByteBuffer.wrap(file, pos, len).order(ByteOrder.BIG_ENDIAN);
+                minBlock = bb.getShort() & 0xFFFF;
+                maxBlock = bb.getShort() & 0xFFFF;
+                minFrame = ((bb.get() & 0xFF) << 16) | ((bb.get() & 0xFF) << 8) | (bb.get() & 0xFF);
+                maxFrame = ((bb.get() & 0xFF) << 16) | ((bb.get() & 0xFF) << 8) | (bb.get() & 0xFF);
+                long packed = bb.getLong();
+                int rate = (int) (packed >>> 44);
+                int channels = (int) ((packed >>> 41) & 0x7) + 1;
+                int bps = (int) ((packed >>> 36) & 0x1F) + 1;
+                totalSamples = packed & 0xF_FFFF_FFFFL;
+                bb.get(expectedMd5);
+                require(rate == expectedRate && channels == 2 && bps == 24 && totalSamples == expectedFrames,
+                        "STREAMINFO mismatch: rate=" + rate + " ch=" + channels + " bps=" + bps + " frames=" + totalSamples);
+            } else if (type == 4) {
+                var bb = ByteBuffer.wrap(file, pos, len).order(ByteOrder.LITTLE_ENDIAN);
+                int vendorLen = bb.getInt();
+                bb.position(bb.position() + vendorLen);
+                int count = bb.getInt();
+                for (int i = 0; i < count; i++) {
+                    int commentLen = bb.getInt();
+                    byte[] bytes = new byte[commentLen];
+                    bb.get(bytes);
+                    String comment = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                    if (comment.startsWith("TITLE=")) foundTitle = comment.substring(6);
+                }
+            }
+            pos += len;
+        }
+        require(java.util.Objects.equals(expectedTitle, foundTitle),
+                "unexpected TITLE metadata: " + foundTitle);
+
+        int[] decodedLeft = new int[expectedFrames];
+        int[] decodedRight = new int[expectedFrames];
+        int frameOut = 0;
+        int frameIndex = 0;
+        int actualMinFrame = Integer.MAX_VALUE;
+        int actualMaxFrame = 0;
+        var md5 = java.security.MessageDigest.getInstance("MD5");
+        var reader = new FlacBitReader(file, pos);
+        while (reader.bytePos < file.length) {
+            int frameStart = reader.bytePos;
+            int sync = reader.readBits(14);
+            require(sync == 0x3FFE, "bad FLAC frame sync at " + frameStart);
+            require(reader.readBits(1) == 0 && reader.readBits(1) == 0, "unexpected reserved/blocking bit");
+            int blockCode = reader.readBits(4);
+            int rateCode = reader.readBits(4);
+            int channelAssign = reader.readBits(4);
+            int sampleSize = reader.readBits(3);
+            require(reader.readBits(1) == 0, "unexpected reserved bit");
+            require(channelAssign == 1 && sampleSize == 6, "unexpected channel/bps code");
+            int parsedFrameNumber = reader.readUtf8();
+            require(parsedFrameNumber == frameIndex, "frame number mismatch: " + parsedFrameNumber);
+            int blockSize = switch (blockCode) {
+                case 6 -> reader.readBits(8) + 1;
+                case 7 -> reader.readBits(16) + 1;
+                case 12 -> 4096;
+                default -> throw new AssertionError("unexpected block code " + blockCode);
+            };
+            int headerRate = switch (rateCode) {
+                case 0 -> expectedRate;
+                case 9 -> 44100;
+                case 10 -> 48000;
+                default -> throw new AssertionError("unexpected rate code " + rateCode);
+            };
+            require(headerRate == expectedRate, "frame header rate mismatch");
+            int expectedCrc8 = FlacWriter.crc8(
+                    java.util.Arrays.copyOfRange(file, frameStart, reader.bytePos), reader.bytePos - frameStart);
+            int actualCrc8 = reader.readBits(8);
+            require(actualCrc8 == expectedCrc8, "CRC-8 mismatch in frame " + frameIndex);
+
+            decodeSubframe(reader, decodedLeft, frameOut, blockSize, 24);
+            decodeSubframe(reader, decodedRight, frameOut, blockSize, 24);
+            reader.align();
+            int crcStart = frameStart;
+            int crcLen = reader.bytePos - crcStart;
+            int expectedCrc16 = FlacWriter.crc16(java.util.Arrays.copyOfRange(file, crcStart, reader.bytePos), crcLen);
+            int actualCrc16 = reader.readBits(16);
+            require(actualCrc16 == expectedCrc16, "CRC-16 mismatch in frame " + frameIndex);
+
+            int frameLen = reader.bytePos - frameStart;
+            actualMinFrame = Math.min(actualMinFrame, frameLen);
+            actualMaxFrame = Math.max(actualMaxFrame, frameLen);
+
+            for (int i = 0; i < blockSize; i++) {
+                int l = decodedLeft[frameOut + i];
+                int r = decodedRight[frameOut + i];
+                int expL = FlacWriter.toPcm24(input[(frameOut + i) * 2]);
+                int expR = FlacWriter.toPcm24(input[(frameOut + i) * 2 + 1]);
+                require(l == expL && r == expR,
+                        "PCM mismatch at frame " + (frameOut + i) + ": got (" + l + "," + r + ") expected (" + expL + "," + expR + ")");
+                md5.update(new byte[]{(byte) l, (byte) (l >>> 8), (byte) (l >>> 16),
+                        (byte) r, (byte) (r >>> 8), (byte) (r >>> 16)});
+            }
+            frameOut += blockSize;
+            frameIndex++;
+        }
+        require(frameOut == expectedFrames, "decoded frame count mismatch");
+        require(minFrame == actualMinFrame && maxFrame == actualMaxFrame, "STREAMINFO frame size bounds mismatch");
+        require(minBlock == maxBlock && maxBlock == Math.min(4096, expectedFrames), "STREAMINFO block size mismatch");
+        require(java.util.Arrays.equals(expectedMd5, md5.digest()), "STREAMINFO MD5 mismatch");
+    }
+
+    private static void decodeSubframe(FlacBitReader reader, int[] out, int offset, int count, int bps) {
+        int header = reader.readBits(8);
+        require((header & 0x81) == 0, "unexpected subframe padding or wasted bits");
+        int type = (header >>> 1) & 0x3F;
+        if (type == 0) {
+            int value = reader.readSigned(bps);
+            java.util.Arrays.fill(out, offset, offset + count, value);
+        } else if (type == 1) {
+            for (int i = 0; i < count; i++) out[offset + i] = reader.readSigned(bps);
+        } else if (type >= 8 && type <= 12) {
+            int order = type - 8;
+            for (int i = 0; i < order; i++) out[offset + i] = reader.readSigned(bps);
+            int method = reader.readBits(2);
+            require(method == 0 || method == 1, "unexpected residual coding method " + method);
+            int paramBits = method == 0 ? 4 : 5;
+            int partOrder = reader.readBits(4);
+            int partitions = 1 << partOrder;
+            int partSize = count >> partOrder;
+            int idx = order;
+            for (int p = 0; p < partitions; p++) {
+                int n = p == 0 ? partSize - order : partSize;
+                int k = reader.readBits(paramBits);
+                for (int i = 0; i < n; i++) {
+                    int q = 0;
+                    while (reader.readBits(1) == 0) q++;
+                    int rem = k == 0 ? 0 : reader.readBits(k);
+                    int u = (q << k) | rem;
+                    int r = (u & 1) == 0 ? (u >>> 1) : -(u >>> 1) - 1;
+                    int pred = switch (order) {
+                        case 0 -> 0;
+                        case 1 -> out[offset + idx - 1];
+                        case 2 -> 2 * out[offset + idx - 1] - out[offset + idx - 2];
+                        case 3 -> 3 * out[offset + idx - 1] - 3 * out[offset + idx - 2] + out[offset + idx - 3];
+                        case 4 -> 4 * out[offset + idx - 1] - 6 * out[offset + idx - 2]
+                                + 4 * out[offset + idx - 3] - out[offset + idx - 4];
+                        default -> throw new AssertionError();
+                    };
+                    out[offset + idx] = pred + r;
+                    idx++;
+                }
+            }
+        } else {
+            throw new AssertionError("unexpected subframe type " + type);
+        }
+    }
+
+    private static final class FlacBitReader {
+        private final byte[] data;
+        int bytePos;
+        private int bitPos;
+
+        FlacBitReader(byte[] data, int start) {
+            this.data = data;
+            this.bytePos = start;
+        }
+
+        int readBits(int count) {
+            int value = 0;
+            for (int i = 0; i < count; i++) {
+                int bit = (data[bytePos] >>> (7 - bitPos)) & 1;
+                value = (value << 1) | bit;
+                if (++bitPos == 8) {
+                    bitPos = 0;
+                    bytePos++;
+                }
+            }
+            return value;
+        }
+
+        int readSigned(int count) {
+            int raw = readBits(count);
+            int shift = 32 - count;
+            return (raw << shift) >> shift;
+        }
+
+        int readUtf8() {
+            int first = readBits(8);
+            if ((first & 0x80) == 0) return first;
+            int ones = 0;
+            for (int mask = 0x80; (first & mask) != 0; mask >>>= 1) ones++;
+            int value = first & ((1 << (7 - ones)) - 1);
+            for (int i = 1; i < ones; i++) {
+                int cont = readBits(8);
+                require((cont & 0xC0) == 0x80, "bad UTF-8 frame number");
+                value = (value << 6) | (cont & 0x3F);
+            }
+            return value;
+        }
+
+        void align() {
+            if (bitPos != 0) {
+                require(readBits(8 - bitPos) == 0, "non-zero frame padding");
+            }
+        }
     }
 
     private static void loudnessChecks() throws IOException {
@@ -443,9 +769,15 @@ final class PcmChecks {
         var main = (List<?>) server.invoke(name, "render", new Object[]{"fixture", context}, render);
         require(main.stream().anyMatch(row -> "quick".equals(((Map<?, ?>) row).get("action"))),
                 "generic panel did not offer quick separation for the selected track");
-        var gear = findControl(main, "action", "settings");
-        require(gear != null && "chip".equals(gear.get("style")) && ((String) gear.get("svg")).contains("<circle"),
-                "mixer header did not expose the settings icon");
+        var header = findControl(main, "id", "heading");
+        var headerChildren = (List<?>) header.get("children");
+        var export = findControl(headerChildren, "action", "export");
+        var gear = findControl(headerChildren, "action", "settings");
+        require(export != null && "chip".equals(export.get("style")) && ((String) export.get("svg")).contains("<svg")
+                        && Boolean.FALSE.equals(export.get("enabled"))
+                        && gear != null && "chip".equals(gear.get("style")) && ((String) gear.get("svg")).contains("<circle")
+                        && headerChildren.indexOf(export) == headerChildren.indexOf(gear) - 1,
+                "mixer header did not place the export icon directly left of the settings icon");
         var stale = (List<?>) server.invoke(name, "render", new Object[]{"fixture",
                 Map.of("trackId", "previous", "path", track.path().toString())}, render);
         require(stale.stream().noneMatch(row -> "quick".equals(((Map<?, ?>) row).get("action"))),
@@ -619,6 +951,20 @@ final class PcmChecks {
             require(jobs.snapshot("a").notice().contains("已取消"), "active cancellation did not finish");
             clock.set(TimeUnit.SECONDS.toNanos(8));
             require(jobs.snapshot("a").notice().isEmpty(), "a job notice outlived its display duration");
+
+            var exportResult = new AtomicReference<TrackMixJobs.Result>();
+            require(jobs.export("Export song", task -> {
+                task.measure("export-flac", OperationProgress.Unit.BYTES, 512, 1024);
+                var snap = jobs.snapshot("a");
+                require(!snap.currentQueued() && snap.items().size() == 1
+                        && snap.items().getFirst().kind() == TrackMixJobs.Kind.EXPORT
+                        && snap.items().getFirst().progress().label().startsWith("导出 FLAC 50%"),
+                        "export job snapshot mismatch");
+                return "已导出 mix.flac";
+            }, exportResult::set), "export job was not queued");
+            work.removeFirst().run();
+            require(exportResult.get() != null && exportResult.get().success()
+                    && exportResult.get().message().equals("已导出 mix.flac"), "export job callback mismatch");
         }
     }
 

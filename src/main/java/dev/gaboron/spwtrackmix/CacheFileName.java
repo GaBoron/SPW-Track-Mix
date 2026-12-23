@@ -20,12 +20,18 @@ record CacheFileName(String prefix, String model, boolean pcm, boolean quick, St
     }
 
     String forTitle(String title) {
-        String safeTitle = title.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}<>:\"/\\\\|?*]", " ").strip();
-        if (safeTitle.isBlank()) return key() + ".jema";
+        String safeTitle = sanitizeTitle(title, "");
+        if (safeTitle.isEmpty()) return key() + ".jema";
+        return safeTitle + suffix() + " [" + key() + "].jema";
+    }
+
+    static String sanitizeTitle(String title, String fallback) {
+        String safeTitle = title == null ? "" : title.replaceAll("[\\p{Cc}\\p{Zl}\\p{Zp}<>:\"/\\\\|?*]", " ").strip();
+        if (safeTitle.isBlank()) return fallback;
         if (safeTitle.codePointCount(0, safeTitle.length()) > 64) {
             safeTitle = safeTitle.substring(0, safeTitle.offsetByCodePoints(0, 64)).stripTrailing();
         }
-        return safeTitle + suffix() + " [" + key() + "].jema";
+        return safeTitle;
     }
 
     String title() {

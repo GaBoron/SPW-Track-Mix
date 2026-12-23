@@ -14,7 +14,7 @@ final class TrackMixJobs implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(TrackMixJobs.class.getName());
     private static final long NOTICE_DURATION = TimeUnit.SECONDS.toNanos(8);
 
-    enum Kind { STANDARD, QUICK, MAINTENANCE }
+    enum Kind { STANDARD, QUICK, EXPORT, MAINTENANCE }
 
     record Item(int id, String title, Kind kind, boolean running, boolean cancelling, OperationProgress.View progress) {}
     record Snapshot(List<Item> items, boolean currentQueued, String notice, int noticeId) {
@@ -54,6 +54,12 @@ final class TrackMixJobs implements AutoCloseable {
         if (!closed && !contains(digest)) {
             queue(title, digest, quick ? Kind.QUICK : Kind.STANDARD, work, null);
         }
+    }
+
+    synchronized boolean export(String title, Work work, Consumer<Result> finished) {
+        if (closed) return false;
+        queue(title, null, Kind.EXPORT, work, finished);
+        return true;
     }
 
     synchronized void maintain(String title, Work work) {
