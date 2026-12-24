@@ -33,6 +33,7 @@ record OperationProgress(String stage, double fraction, Unit unit, double rate, 
             case "analyze" -> "分析音轨响度";
             case "encode-prepare", "encode" -> "编码 JEMA";
             case "cache", "flush" -> "保存音轨缓存";
+            case "export-flac" -> "导出 FLAC";
             case "cache-directory" -> "迁移音轨缓存";
             case "recycle" -> "移入回收站";
             default -> "正在处理";

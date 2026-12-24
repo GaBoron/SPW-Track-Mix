@@ -14,7 +14,7 @@ final class TrackMixJobs implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger(TrackMixJobs.class.getName());
     private static final long NOTICE_DURATION = TimeUnit.SECONDS.toNanos(8);
 
-    enum Kind { STANDARD, QUICK, MAINTENANCE }
+    enum Kind { STANDARD, QUICK, EXPORT, MAINTENANCE }
 
     record Item(int id, String title, Kind kind, boolean running, boolean cancelling, OperationProgress.View progress) {}
     record Snapshot(List<Item> items, boolean currentQueued, String notice, int noticeId) {
@@ -56,13 +56,23 @@ final class TrackMixJobs implements AutoCloseable {
         }
     }
 
+    synchronized boolean export(String title, Work work, Consumer<Result> finished) {
+        return export(title, work, finished, null);
+    }
+
+    synchronized boolean export(String title, Work work, Consumer<Result> finished, Runnable cleanup) {
+        if (closed) return false;
+        queue(title, null, Kind.EXPORT, work, finished, cleanup);
+        return true;
+    }
+
     synchronized void maintain(String title, Work work) {
         maintain(title, work, null);
     }
 
     synchronized boolean maintain(String title, Work work, Consumer<Result> finished) {
         if (closed || active != null) return false;
-        queue(title, null, Kind.MAINTENANCE, work, finished);
+        queue(title, null, Kind.MAINTENANCE, work, finished, null);
         return true;
     }
 
@@ -85,7 +95,11 @@ final class TrackMixJobs implements AutoCloseable {
     }
 
     private void queue(String title, String digest, Kind kind, Work work, Consumer<Result> finished) {
-        waiting.addLast(new Job(++nextId, title, digest, kind, work, finished, nanoTime));
+        queue(title, digest, kind, work, finished, null);
+    }
+
+    private void queue(String title, String digest, Kind kind, Work work, Consumer<Result> finished, Runnable cleanup) {
+        waiting.addLast(new Job(++nextId, title, digest, kind, work, finished, cleanup, nanoTime));
         notice = "";
         if (active == null) {
             startNext();
@@ -131,16 +145,20 @@ final class TrackMixJobs implements AutoCloseable {
         try {
             refreshStorage.run();
         } finally {
-            synchronized (this) {
-                notice = job.title + " · " + result.message;
-                noticeId++;
-                noticeStarted = nanoTime.getAsLong();
-                active = null;
-                if (!closed) {
-                    startNext();
+            try {
+                if (job.cleanup != null) job.cleanup.run();
+            } finally {
+                synchronized (this) {
+                    notice = job.title + " · " + result.message;
+                    noticeId++;
+                    noticeStarted = nanoTime.getAsLong();
+                    active = null;
+                    if (!closed) {
+                        startNext();
+                    }
                 }
+                if (job.finished != null) job.finished.accept(result);
             }
-            if (job.finished != null) job.finished.accept(result);
         }
     }
 
@@ -151,14 +169,24 @@ final class TrackMixJobs implements AutoCloseable {
                 active.thread.interrupt();
             }
         } else {
-            waiting.removeIf(job -> job.id == id);
+            var iterator = waiting.iterator();
+            while (iterator.hasNext()) {
+                Job job = iterator.next();
+                if (job.id == id) {
+                    iterator.remove();
+                    if (job.cleanup != null) job.cleanup.run();
+                }
+            }
         }
     }
 
     @Override
     public synchronized void close() {
         closed = true;
-        waiting.clear();
+        while (!waiting.isEmpty()) {
+            Job job = waiting.pollFirst();
+            if (job.cleanup != null) job.cleanup.run();
+        }
         cancel(0);
         active = null;
     }
@@ -174,17 +202,20 @@ final class TrackMixJobs implements AutoCloseable {
         private final Kind kind;
         private final Work work;
         private final Consumer<Result> finished;
+        private final Runnable cleanup;
         private volatile OperationProgress progress;
         private Thread thread;
         private final PythonEngine.Task task;
 
-        Job(int id, String title, String digest, Kind kind, Work work, Consumer<Result> finished, LongSupplier nanoTime) {
+        Job(int id, String title, String digest, Kind kind, Work work, Consumer<Result> finished,
+            Runnable cleanup, LongSupplier nanoTime) {
             this.id = id;
             this.title = title;
             this.digest = digest;
             this.kind = kind;
             this.work = work;
             this.finished = finished;
+            this.cleanup = cleanup;
             task = new PythonEngine.Task(value -> progress = value, nanoTime);
             task.stage("");
         }

@@ -92,7 +92,7 @@ public final class TrackMixPlugin extends SpwPlugin {
             window = new TrackMixHostUi(created);
             window.install();
             created.start();
-            link = new TrackMixLink(created, window.getCacheDirectories());
+            link = new TrackMixLink(created, window.getCacheDirectories(), window.getExportActions());
             session = created;
             mixerWindow = window;
         } catch (RuntimeException | Error error) {

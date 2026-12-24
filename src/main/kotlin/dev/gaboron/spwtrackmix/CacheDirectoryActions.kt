@@ -11,6 +11,17 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun activeWindowHandle(): Long {
+    val activeWindow = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
+    return generateSequence(activeWindow) { it.owner }.firstNotNullOfOrNull { window ->
+        when (window) {
+            is ComposeWindow -> window.windowHandle
+            is ComposeDialog -> window.windowHandle
+            else -> null
+        }
+    } ?: 0L
+}
+
 internal class CacheDirectoryActions(private val session: TrackMixSession) : AutoCloseable {
     private val picking = AtomicBoolean()
     @Volatile private var closed = false
@@ -23,14 +34,7 @@ internal class CacheDirectoryActions(private val session: TrackMixSession) : Aut
                 return@invokeLater
             }
             val owner = try {
-                val activeWindow = KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
-                generateSequence(activeWindow) { it.owner }.firstNotNullOfOrNull { window ->
-                    when (window) {
-                        is ComposeWindow -> window.windowHandle
-                        is ComposeDialog -> window.windowHandle
-                        else -> null
-                    }
-                } ?: 0L
+                activeWindowHandle()
             } catch (failure: RuntimeException) {
                 picking.set(false)
                 reportPickerFailure(failure)

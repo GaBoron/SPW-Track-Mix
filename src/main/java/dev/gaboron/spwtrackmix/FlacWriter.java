@@ -1,0 +1,625 @@
+package dev.gaboron.spwtrackmix;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+
+/**
+ * Lossless 24-bit stereo FLAC encoder (RFC 9639) supporting constant, verbatim,
+ * and fixed-predictor subframes with partitioned Rice residual coding.
+ */
+final class FlacWriter implements AutoCloseable {
+    static final int BLOCK_SIZE = 4096;
+    private static final int BITS_PER_SAMPLE = 24;
+    private static final int CHANNELS = 2;
+    private static final int STREAMINFO_LENGTH = 34;
+    private static final int MIN_FRAME_SIZE_OFFSET = 12;
+    private static final int MAX_FRAME_SIZE_OFFSET = 15;
+    private static final int MD5_OFFSET = 26;
+    private static final int MAX_PARTITION_ORDER = 4;
+    private static final int MAX_FIXED_ORDER = 4;
+    private static final double PCM24_SCALE = 8_388_607.0;
+    private static final byte[] VENDOR = "SPW Track Mix".getBytes(StandardCharsets.UTF_8);
+
+    private static final int[] CRC8_TABLE = buildCrc8Table();
+    private static final int[] CRC16_TABLE = buildCrc16Table();
+
+    private final Path destination;
+    private final Path pending;
+    private final FileChannel channel;
+    private final int sampleRate;
+    private final long totalFrames;
+    private final int streamBlockSize;
+    private final int sampleRateCode;
+    private final MessageDigest md5;
+    private final int[] left = new int[BLOCK_SIZE];
+    private final int[] right = new int[BLOCK_SIZE];
+    private final int[] residualsLeft = new int[BLOCK_SIZE];
+    private final int[] residualsRight = new int[BLOCK_SIZE];
+    private final byte[] md5Buffer = new byte[BLOCK_SIZE * CHANNELS * 3];
+    private final BitWriter bits = new BitWriter(BLOCK_SIZE * CHANNELS * 4 + 128);
+    private int buffered;
+    private int frameNumber;
+    private long writtenFrames;
+    private int minFrameSize = Integer.MAX_VALUE;
+    private int maxFrameSize;
+    private boolean finished;
+    private boolean closed;
+
+    FlacWriter(Path destination, int sampleRate, long totalFrames, String title) throws IOException {
+        if (sampleRate < 8000 || sampleRate > 384000) {
+            throw new IllegalArgumentException("不支持的 FLAC 采样率: " + sampleRate);
+        }
+        if (totalFrames <= 0 || totalFrames > 0xF_FFFF_FFFFL) {
+            throw new IllegalArgumentException("无效的 FLAC 帧数: " + totalFrames);
+        }
+        this.destination = destination.toAbsolutePath().normalize();
+        Path parent = this.destination.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        this.pending = Files.createTempFile(parent, ".trackmix-export-", ".pending");
+        this.sampleRate = sampleRate;
+        this.totalFrames = totalFrames;
+        this.streamBlockSize = (int) Math.min(BLOCK_SIZE, totalFrames);
+        this.sampleRateCode = sampleRateCode(sampleRate);
+        try {
+            this.md5 = MessageDigest.getInstance("MD5");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+        try {
+            this.channel = FileChannel.open(pending, StandardOpenOption.READ, StandardOpenOption.WRITE,
+                    StandardOpenOption.TRUNCATE_EXISTING);
+            writeStreamHeader(title);
+        } catch (IOException | RuntimeException error) {
+            cleanupPending();
+            throw error;
+        }
+    }
+
+    void writeFrames(float[] stereoPcm, int frames) throws IOException {
+        if (closed || finished) {
+            throw new IllegalStateException("FLAC writer is closed");
+        }
+        if (frames < 0 || frames * CHANNELS > stereoPcm.length) {
+            throw new IllegalArgumentException("Invalid PCM slice");
+        }
+        if (writtenFrames + buffered + frames > totalFrames) {
+            throw new IOException("导出音频超出预期长度");
+        }
+        int offset = 0;
+        while (offset < frames) {
+            int copy = Math.min(BLOCK_SIZE - buffered, frames - offset);
+            for (int i = 0; i < copy; i++) {
+                int index = (offset + i) * 2;
+                left[buffered + i] = toPcm24(stereoPcm[index]);
+                right[buffered + i] = toPcm24(stereoPcm[index + 1]);
+            }
+            buffered += copy;
+            offset += copy;
+            if (buffered == BLOCK_SIZE) {
+                flushBlock();
+            }
+        }
+    }
+
+    void finish() throws IOException {
+        if (finished) {
+            return;
+        }
+        if (buffered > 0) {
+            flushBlock();
+        }
+        if (writtenFrames != totalFrames) {
+            throw new IOException("导出音频帧数不完整");
+        }
+        int minSize = minFrameSize == Integer.MAX_VALUE ? 0 : minFrameSize;
+        ByteBuffer patch = ByteBuffer.allocate(6);
+        putInt24(patch, minSize);
+        putInt24(patch, maxFrameSize);
+        patch.flip();
+        writeAt(patch, MIN_FRAME_SIZE_OFFSET);
+        writeAt(ByteBuffer.wrap(md5.digest()), MD5_OFFSET);
+        channel.force(false);
+        channel.close();
+        try {
+            Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException fallback) {
+            Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
+        }
+        finished = true;
+        closed = true;
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        try {
+            if (channel != null && channel.isOpen()) {
+                channel.close();
+            }
+        } catch (IOException ignored) {
+            // Closing after an error or cancellation.
+        } finally {
+            if (!finished) {
+                cleanupPending();
+            }
+        }
+    }
+
+    private void cleanupPending() {
+        try {
+            Files.deleteIfExists(pending);
+        } catch (IOException ignored) {
+            // Best-effort cleanup of our temporary export file.
+        }
+    }
+
+    private void writeStreamHeader(String title) throws IOException {
+        String cleanTitle = title == null ? "" : title.strip();
+        boolean hasComment = !cleanTitle.isEmpty();
+
+        ByteBuffer header = ByteBuffer.allocate(4 + 4 + STREAMINFO_LENGTH).order(ByteOrder.BIG_ENDIAN);
+        header.put((byte) 'f').put((byte) 'L').put((byte) 'a').put((byte) 'C');
+        header.put((byte) (hasComment ? 0 : 0x80));
+        putInt24(header, STREAMINFO_LENGTH);
+        header.putShort((short) streamBlockSize);
+        header.putShort((short) streamBlockSize);
+        putInt24(header, 0);
+        putInt24(header, 0);
+        long packed = ((long) sampleRate << 44)
+                | ((long) (CHANNELS - 1) << 41)
+                | ((long) (BITS_PER_SAMPLE - 1) << 36)
+                | (totalFrames & 0xF_FFFF_FFFFL);
+        header.putLong(packed);
+        header.position(header.position() + 16);
+        header.flip();
+        writeFully(header);
+
+        if (hasComment) {
+            byte[] comment = ("TITLE=" + cleanTitle).getBytes(StandardCharsets.UTF_8);
+            int length = 4 + VENDOR.length + 4 + 4 + comment.length;
+            if (length <= 0xFFFFFF) {
+                ByteBuffer block = ByteBuffer.allocate(4 + length).order(ByteOrder.LITTLE_ENDIAN);
+                block.put((byte) (0x80 | 4));
+                block.put((byte) (length >>> 16));
+                block.put((byte) (length >>> 8));
+                block.put((byte) length);
+                block.putInt(VENDOR.length);
+                block.put(VENDOR);
+                block.putInt(1);
+                block.putInt(comment.length);
+                block.put(comment);
+                block.flip();
+                writeFully(block);
+            }
+        }
+    }
+
+    private void flushBlock() throws IOException {
+        int count = buffered;
+        buffered = 0;
+
+        int md5Len = 0;
+        for (int i = 0; i < count; i++) {
+            int l = left[i];
+            int r = right[i];
+            md5Buffer[md5Len++] = (byte) l;
+            md5Buffer[md5Len++] = (byte) (l >>> 8);
+            md5Buffer[md5Len++] = (byte) (l >>> 16);
+            md5Buffer[md5Len++] = (byte) r;
+            md5Buffer[md5Len++] = (byte) (r >>> 8);
+            md5Buffer[md5Len++] = (byte) (r >>> 16);
+        }
+        md5.update(md5Buffer, 0, md5Len);
+
+        bits.reset();
+        writeFrameHeader(count);
+        writeSubframe(left, residualsLeft, count);
+        writeSubframe(right, residualsRight, count);
+        bits.alignToByte();
+        int crc16 = crc16(bits.buffer, bits.size);
+        bits.writeByte(crc16 >>> 8);
+        bits.writeByte(crc16);
+
+        int frameSize = bits.size;
+        minFrameSize = Math.min(minFrameSize, frameSize);
+        maxFrameSize = Math.max(maxFrameSize, frameSize);
+        writeFully(ByteBuffer.wrap(bits.buffer, 0, frameSize));
+        frameNumber++;
+        writtenFrames += count;
+    }
+
+    private void writeFrameHeader(int count) {
+        bits.writeBits(0x3FFE, 14);
+        bits.writeBits(0, 1);
+        bits.writeBits(0, 1); // Fixed-blocksize strategy
+
+        int blockCode;
+        if (count == BLOCK_SIZE) {
+            blockCode = 0b1100; // 4096 samples
+        } else if (count <= 256) {
+            blockCode = 0b0110; // 8-bit (blockSize - 1)
+        } else {
+            blockCode = 0b0111; // 16-bit (blockSize - 1)
+        }
+        bits.writeBits(blockCode, 4);
+        bits.writeBits(sampleRateCode, 4);
+        bits.writeBits(0b0001, 4); // Independent stereo (left, right)
+        bits.writeBits(0b110, 3);  // 24 bits per sample
+        bits.writeBits(0, 1);
+
+        writeUtf8(frameNumber);
+        if (blockCode == 0b0110) {
+            bits.writeByte(count - 1);
+        } else if (blockCode == 0b0111) {
+            bits.writeByte((count - 1) >>> 8);
+            bits.writeByte(count - 1);
+        }
+        bits.writeByte(crc8(bits.buffer, bits.size));
+    }
+
+    private void writeSubframe(int[] samples, int[] residuals, int count) {
+        if (isConstant(samples, count)) {
+            bits.writeByte(0); // type = CONSTANT (000000), no wasted bits
+            bits.writeSigned(samples[0], BITS_PER_SAMPLE);
+            return;
+        }
+
+        long verbatimBits = 8L + (long) count * BITS_PER_SAMPLE;
+        int bestOrder = -1;
+        int bestPartitionOrder = 0;
+        boolean bestFiveBit = false;
+        long bestBits = verbatimBits;
+        int maxOrder = Math.min(MAX_FIXED_ORDER, count);
+
+        for (int order = 0; order <= maxOrder; order++) {
+            computeResiduals(samples, residuals, count, order);
+            for (int partOrder = 0; partOrder <= MAX_PARTITION_ORDER; partOrder++) {
+                int partitions = 1 << partOrder;
+                if ((count & (partitions - 1)) != 0) {
+                    break;
+                }
+                int partSize = count >> partOrder;
+                if (partSize < order || partSize == 0) {
+                    continue;
+                }
+                boolean fiveBit = needsFiveBitRice(residuals, count, order, partitions, partSize);
+                long cost = estimateFixedBits(residuals, count, order, partitions, partSize, fiveBit);
+                if (cost < bestBits) {
+                    bestBits = cost;
+                    bestOrder = order;
+                    bestPartitionOrder = partOrder;
+                    bestFiveBit = fiveBit;
+                }
+            }
+        }
+
+        if (bestOrder < 0) {
+            bits.writeByte(1 << 1); // type = VERBATIM (000001)
+            for (int i = 0; i < count; i++) {
+                bits.writeSigned(samples[i], BITS_PER_SAMPLE);
+            }
+            return;
+        }
+
+        computeResiduals(samples, residuals, count, bestOrder);
+        bits.writeByte((8 + bestOrder) << 1); // type = FIXED (001000..001100)
+        for (int i = 0; i < bestOrder; i++) {
+            bits.writeSigned(samples[i], BITS_PER_SAMPLE);
+        }
+        bits.writeBits(bestFiveBit ? 1 : 0, 2);
+        bits.writeBits(bestPartitionOrder, 4);
+
+        int partitions = 1 << bestPartitionOrder;
+        int partSize = count >> bestPartitionOrder;
+        int paramBits = bestFiveBit ? 5 : 4;
+        int maxParam = bestFiveBit ? 30 : 14;
+        int index = bestOrder;
+        for (int part = 0; part < partitions; part++) {
+            int n = part == 0 ? partSize - bestOrder : partSize;
+            int k = chooseRiceParam(residuals, index, n, maxParam);
+            bits.writeBits(k, paramBits);
+            for (int i = 0; i < n; i++) {
+                int r = residuals[index + i];
+                int u = (r << 1) ^ (r >> 31);
+                bits.writeUnary(u >>> k);
+                if (k > 0) {
+                    bits.writeBits(u & ((1 << k) - 1), k);
+                }
+            }
+            index += n;
+        }
+    }
+
+    private static boolean isConstant(int[] samples, int count) {
+        int first = samples[0];
+        for (int i = 1; i < count; i++) {
+            if (samples[i] != first) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void computeResiduals(int[] samples, int[] residuals, int count, int order) {
+        switch (order) {
+            case 0 -> System.arraycopy(samples, 0, residuals, 0, count);
+            case 1 -> {
+                for (int i = 1; i < count; i++) {
+                    residuals[i] = samples[i] - samples[i - 1];
+                }
+            }
+            case 2 -> {
+                for (int i = 2; i < count; i++) {
+                    residuals[i] = samples[i] - 2 * samples[i - 1] + samples[i - 2];
+                }
+            }
+            case 3 -> {
+                for (int i = 3; i < count; i++) {
+                    residuals[i] = samples[i] - 3 * samples[i - 1] + 3 * samples[i - 2] - samples[i - 3];
+                }
+            }
+            case 4 -> {
+                for (int i = 4; i < count; i++) {
+                    residuals[i] = samples[i] - 4 * samples[i - 1] + 6 * samples[i - 2]
+                            - 4 * samples[i - 3] + samples[i - 4];
+                }
+            }
+            default -> throw new IllegalArgumentException("Invalid fixed order: " + order);
+        }
+    }
+
+    private static boolean needsFiveBitRice(int[] residuals, int count, int order, int partitions, int partSize) {
+        int index = order;
+        for (int part = 0; part < partitions; part++) {
+            int n = part == 0 ? partSize - order : partSize;
+            if (chooseRiceParam(residuals, index, n, 30) > 14) {
+                return true;
+            }
+            index += n;
+        }
+        return false;
+    }
+
+    private static long estimateFixedBits(int[] residuals, int count, int order, int partitions, int partSize,
+                                          boolean fiveBit) {
+        int paramBits = fiveBit ? 5 : 4;
+        int maxParam = fiveBit ? 30 : 14;
+        long total = 8L + (long) order * BITS_PER_SAMPLE + 2 + 4;
+        int index = order;
+        for (int part = 0; part < partitions; part++) {
+            int n = part == 0 ? partSize - order : partSize;
+            int k = chooseRiceParam(residuals, index, n, maxParam);
+            total += paramBits + partitionCost(residuals, index, n, k);
+            index += n;
+        }
+        return total;
+    }
+
+    private static int chooseRiceParam(int[] residuals, int start, int length, int maxParam) {
+        if (length <= 0) {
+            return 0;
+        }
+        long sum = 0;
+        for (int i = 0; i < length; i++) {
+            int r = residuals[start + i];
+            sum += (r << 1) ^ (r >> 31);
+        }
+        if (sum == 0) {
+            return 0;
+        }
+        long mean = sum / length;
+        int guess = mean == 0 ? 0 : 63 - Long.numberOfLeadingZeros(mean);
+        int lo = Math.max(0, guess - 1);
+        int hi = Math.min(maxParam, guess + 2);
+        int bestK = lo;
+        long bestCost = Long.MAX_VALUE;
+        for (int k = lo; k <= hi; k++) {
+            long cost = partitionCost(residuals, start, length, k);
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestK = k;
+            }
+        }
+        return bestK;
+    }
+
+    private static long partitionCost(int[] residuals, int start, int length, int k) {
+        long total = (long) length * (1 + k);
+        for (int i = 0; i < length; i++) {
+            int r = residuals[start + i];
+            total += ((r << 1) ^ (r >> 31)) >>> k;
+        }
+        return total;
+    }
+
+    private void writeUtf8(int value) {
+        if (value < 0x80) {
+            bits.writeByte(value);
+        } else if (value < 0x800) {
+            bits.writeByte(0xC0 | (value >>> 6));
+            bits.writeByte(0x80 | (value & 0x3F));
+        } else if (value < 0x10000) {
+            bits.writeByte(0xE0 | (value >>> 12));
+            bits.writeByte(0x80 | ((value >>> 6) & 0x3F));
+            bits.writeByte(0x80 | (value & 0x3F));
+        } else if (value < 0x200000) {
+            bits.writeByte(0xF0 | (value >>> 18));
+            bits.writeByte(0x80 | ((value >>> 12) & 0x3F));
+            bits.writeByte(0x80 | ((value >>> 6) & 0x3F));
+            bits.writeByte(0x80 | (value & 0x3F));
+        } else {
+            bits.writeByte(0xF8 | (value >>> 24));
+            bits.writeByte(0x80 | ((value >>> 18) & 0x3F));
+            bits.writeByte(0x80 | ((value >>> 12) & 0x3F));
+            bits.writeByte(0x80 | ((value >>> 6) & 0x3F));
+            bits.writeByte(0x80 | (value & 0x3F));
+        }
+    }
+
+    private void writeFully(ByteBuffer buffer) throws IOException {
+        while (buffer.hasRemaining()) {
+            channel.write(buffer);
+        }
+    }
+
+    private void writeAt(ByteBuffer buffer, long position) throws IOException {
+        while (buffer.hasRemaining()) {
+            position += channel.write(buffer, position);
+        }
+    }
+
+    static int toPcm24(float sample) {
+        if (!Float.isFinite(sample)) {
+            return 0;
+        }
+        return (int) Math.round((double) Math.clamp(sample, -1.0f, 1.0f) * PCM24_SCALE);
+    }
+
+    private static int sampleRateCode(int rate) {
+        return switch (rate) {
+            case 88200 -> 1;
+            case 176400 -> 2;
+            case 192000 -> 3;
+            case 8000 -> 4;
+            case 16000 -> 5;
+            case 22050 -> 6;
+            case 24000 -> 7;
+            case 32000 -> 8;
+            case 44100 -> 9;
+            case 48000 -> 10;
+            case 96000 -> 11;
+            default -> 0;
+        };
+    }
+
+    private static void putInt24(ByteBuffer buffer, int value) {
+        buffer.put((byte) (value >>> 16));
+        buffer.put((byte) (value >>> 8));
+        buffer.put((byte) value);
+    }
+
+    static int crc8(byte[] data, int length) {
+        int crc = 0;
+        for (int i = 0; i < length; i++) {
+            crc = CRC8_TABLE[(crc ^ (data[i] & 0xFF)) & 0xFF];
+        }
+        return crc;
+    }
+
+    static int crc16(byte[] data, int length) {
+        int crc = 0;
+        for (int i = 0; i < length; i++) {
+            crc = ((crc << 8) ^ CRC16_TABLE[((crc >>> 8) ^ (data[i] & 0xFF)) & 0xFF]) & 0xFFFF;
+        }
+        return crc;
+    }
+
+    private static int[] buildCrc8Table() {
+        var table = new int[256];
+        for (int i = 0; i < 256; i++) {
+            int crc = i;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 0x80) != 0 ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+            }
+            table[i] = crc;
+        }
+        return table;
+    }
+
+    private static int[] buildCrc16Table() {
+        var table = new int[256];
+        for (int i = 0; i < 256; i++) {
+            int crc = i << 8;
+            for (int bit = 0; bit < 8; bit++) {
+                crc = (crc & 0x8000) != 0 ? ((crc << 1) ^ 0x8005) & 0xFFFF : (crc << 1) & 0xFFFF;
+            }
+            table[i] = crc;
+        }
+        return table;
+    }
+
+    private static final class BitWriter {
+        byte[] buffer;
+        int size;
+        private long accumulator;
+        private int bitCount;
+
+        BitWriter(int capacity) {
+            buffer = new byte[capacity];
+        }
+
+        void reset() {
+            size = 0;
+            accumulator = 0;
+            bitCount = 0;
+        }
+
+        void writeBits(long value, int count) {
+            if (count == 0) {
+                return;
+            }
+            long mask = count == 64 ? -1L : (1L << count) - 1;
+            accumulator = (accumulator << count) | (value & mask);
+            bitCount += count;
+            while (bitCount >= 8) {
+                bitCount -= 8;
+                ensureCapacity(1);
+                buffer[size++] = (byte) (accumulator >>> bitCount);
+            }
+        }
+
+        void writeSigned(int value, int count) {
+            writeBits(value, count);
+        }
+
+        void writeByte(int value) {
+            if (bitCount == 0) {
+                ensureCapacity(1);
+                buffer[size++] = (byte) value;
+            } else {
+                writeBits(value & 0xFF, 8);
+            }
+        }
+
+        void writeUnary(int zeros) {
+            int remaining = zeros;
+            while (remaining >= 32) {
+                writeBits(0, 32);
+                remaining -= 32;
+            }
+            if (remaining > 0) {
+                writeBits(0, remaining);
+            }
+            writeBits(1, 1);
+        }
+
+        void alignToByte() {
+            if (bitCount > 0) {
+                writeBits(0, 8 - bitCount);
+            }
+        }
+
+        private void ensureCapacity(int extra) {
+            if (size + extra > buffer.length) {
+                byte[] grown = new byte[Math.max(buffer.length * 2, size + extra)];
+                System.arraycopy(buffer, 0, grown, 0, size);
+                buffer = grown;
+            }
+        }
+    }
+}

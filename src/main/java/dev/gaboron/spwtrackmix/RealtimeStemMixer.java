@@ -7,7 +7,7 @@ import java.util.Arrays;
 final class RealtimeStemMixer {
     private static final ValueLayout.OfFloat FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED;
     private static final int DRY = MixSettings.STEMS;
-    private static final float PEAK_CEILING = 0.995f;
+    static final float PEAK_CEILING = 0.995f;
     private final float[] gains = new float[DRY + 1];
     private final float[] targets = new float[DRY + 1];
     private final float[] increments = new float[DRY + 1];
@@ -21,8 +21,12 @@ final class RealtimeStemMixer {
 
     RealtimeStemMixer(int rate) {
         rampFrames = Math.max(1, rate / 100);
-        limiterRelease = (float) -Math.expm1(-1.0 / (0.08 * rate));
+        limiterRelease = limiterRelease(rate);
         gains[DRY] = 1;
+    }
+
+    static float limiterRelease(int rate) {
+        return (float) -Math.expm1(-1.0 / (0.08 * rate));
     }
 
     boolean process(MemorySegment pcm, long position, int frames, StemCache.Entry entry,
@@ -120,5 +124,40 @@ final class RealtimeStemMixer {
         rampRemaining = 0;
         limiter = 1;
         nextFrame = -1;
+    }
+
+    /** Stateful offline mix renderer matching realtime gains, loudness compensation, and peak limiting without an initial fade-in. */
+    static final class Offline {
+        private final float[] gains = new float[DRY];
+        private final float limiterRelease;
+        private float limiter = 1;
+
+        Offline(StemCache.Entry entry, MixSettings settings) {
+            this.limiterRelease = limiterRelease(entry.rate());
+            float compensation = entry.loudness() == null ? 1 : entry.loudness().gainFor(settings);
+            for (int track = 0; track < DRY; track++) {
+                gains[track] = settings.gain(track) * compensation;
+            }
+        }
+
+        void render(float[] stems, int frames, float[] stereoOut) {
+            int offset = 0;
+            for (int frame = 0; frame < frames; frame++) {
+                float left = 0;
+                float right = 0;
+                for (int track = 0; track < DRY; track++) {
+                    int sample = offset + track * 2;
+                    left += stems[sample] * gains[track];
+                    right += stems[sample + 1] * gains[track];
+                }
+                float peak = Math.max(Math.abs(left), Math.abs(right));
+                float ceilingGain = peak > PEAK_CEILING ? PEAK_CEILING / peak : 1;
+                limiter = Math.min(ceilingGain, limiter + (1 - limiter) * limiterRelease);
+                int out = frame * 2;
+                stereoOut[out] = left * limiter;
+                stereoOut[out + 1] = right * limiter;
+                offset += StemCache.FLOATS_PER_FRAME;
+            }
+        }
     }
 }

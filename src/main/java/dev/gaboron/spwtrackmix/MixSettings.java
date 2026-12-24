@@ -94,4 +94,16 @@ final class MixSettings {
         return preset == Preset.ORIGINAL || (preset == Preset.CUSTOM && muted == 0 && solos == 0
                 && Arrays.equals(volumes, DEFAULT_LEVELS));
     }
+
+    String exportLabel() {
+        if (original()) {
+            return "原曲";
+        }
+        return switch (preset) {
+            case ORIGINAL -> "原曲";
+            case INSTRUMENTAL -> "纯伴奏";
+            case VOCALS -> "仅人声";
+            case CUSTOM -> "混音";
+        };
+    }
 }
