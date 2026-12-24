@@ -296,6 +296,10 @@ final class StemCache implements AutoCloseable {
         return new Entry(target, rate, frames, encoded.peaks, encoded.loudness, quick);
     }
 
+    AudioMetadata readMetadata(Path source) throws IOException {
+        return jema.readTags(source.toAbsolutePath().normalize());
+    }
+
     Window readWindow(Entry entry, int start, int frames) throws IOException {
         if (start < 0 || frames <= 0 || frames > MAX_WINDOW_FRAMES || frames > entry.frames - start) {
             throw new IOException("音轨缓存帧范围无效");

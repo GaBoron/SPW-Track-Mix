@@ -28,6 +28,10 @@ final class JemaCodec implements AutoCloseable {
     private static final String RESOURCE = "/trackmix/TrackMix.Jema.exe";
     private static final int INSPECT = 1;
     private static final int READ = 2;
+    private static final int READ_TAGS = 3;
+    private static final int MAX_TAG_COMMENTS = 4096;
+    private static final int MAX_TAG_PICTURES = 64;
+    private static final int MAX_TAG_TEXT_BYTES = 16 * 1024 * 1024;
     private final Path directory;
     private Path executable;
     private Connection reader;
@@ -83,6 +87,41 @@ final class JemaCodec implements AutoCloseable {
             int rate = connection.readInt();
             int frames = connection.readInt();
             return new Info(rate, frames, connection.readBytes(connection.readInt(), 4096));
+        });
+    }
+
+    AudioMetadata readTags(Path path) throws IOException {
+        return request(connection -> {
+            connection.sendPath(READ_TAGS, path);
+            connection.checkStatus();
+            int commentCount = connection.readInt();
+            if (commentCount < 0 || commentCount > MAX_TAG_COMMENTS) {
+                throw new IOException("无效的音频标签数量");
+            }
+            var comments = new ArrayList<AudioMetadata.Comment>(commentCount);
+            for (int i = 0; i < commentCount; i++) {
+                String key = connection.readString(1024);
+                String value = connection.readString(MAX_TAG_TEXT_BYTES);
+                if (AudioMetadata.isValidVorbisKey(key)) {
+                    comments.add(new AudioMetadata.Comment(key, value));
+                }
+            }
+            int pictureCount = connection.readInt();
+            if (pictureCount < 0 || pictureCount > MAX_TAG_PICTURES) {
+                throw new IOException("无效的封面图片数量");
+            }
+            var blocks = new ArrayList<AudioMetadata.MetadataBlock>(pictureCount);
+            for (int i = 0; i < pictureCount; i++) {
+                int type = connection.readInt();
+                String mime = connection.readString(256);
+                String description = connection.readString(4096);
+                byte[] image = connection.readBytes(connection.readInt(), AudioMetadata.MAX_BLOCK_BYTES);
+                byte[] block = AudioMetadata.buildPictureBlock(type, mime, description, image, 0, image.length);
+                if (block != null) {
+                    blocks.add(new AudioMetadata.MetadataBlock(AudioMetadata.PICTURE_BLOCK_TYPE, block));
+                }
+            }
+            return new AudioMetadata(comments, blocks);
         });
     }
 
@@ -163,6 +202,10 @@ final class JemaCodec implements AutoCloseable {
             byte[] bytes = new byte[length];
             input.readFully(bytes);
             return bytes;
+        }
+
+        String readString(int maximum) throws IOException {
+            return new String(readBytes(readInt(), maximum), StandardCharsets.UTF_8);
         }
 
         int readInt() throws IOException {

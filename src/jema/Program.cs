@@ -8,6 +8,7 @@ const int bytesPerFrame = channels * sizeof(float);
 const int maxWindowFrames = 192000;
 const int inspect = 1;
 const int read = 2;
+const int readTags = 3;
 ushort[] stereoTracks = [2, 2, 2, 2, 2, 2];
 
 try
@@ -49,8 +50,11 @@ void Encode(string raw, string destination, int rate, int frames, string metadat
 
 void Serve()
 {
+    var protocolOut = Console.OpenStandardOutput();
+    // Prevent third-party libraries (e.g. ATL logging) from corrupting the binary IPC stream.
+    Console.SetOut(TextWriter.Null);
     using var input = new BinaryReader(new BufferedStream(Console.OpenStandardInput()), Encoding.UTF8);
-    using var output = new BinaryWriter(new BufferedStream(Console.OpenStandardOutput(), 64 * 1024), Encoding.UTF8);
+    using var output = new BinaryWriter(new BufferedStream(protocolOut, 64 * 1024), Encoding.UTF8);
     // Requests are serial, with little-endian integers and length-prefixed UTF-8 paths.
     // Closing the parent pipe stops this process even after an unclean host exit.
     byte[] samples = [];
@@ -59,7 +63,7 @@ void Serve()
         int operation = input.BaseStream.ReadByte();
         if (operation == -1)
             return;
-        if (operation is not (inspect or read))
+        if (operation is not (inspect or read or readTags))
             throw new InvalidDataException("Unknown codec request.");
 
         int pathBytes = input.ReadInt32();
@@ -72,6 +76,29 @@ void Serve()
         int frames = operation == read ? input.ReadInt32() : 0;
         try
         {
+            if (operation == readTags)
+            {
+                var snapshot = AudioTags.Read(path);
+                output.Write((byte)0);
+                output.Write(snapshot.Comments.Count);
+                foreach (var comment in snapshot.Comments)
+                {
+                    WriteUtf8String(output, comment.Key);
+                    WriteUtf8String(output, comment.Value);
+                }
+                output.Write(snapshot.Pictures.Count);
+                foreach (var pic in snapshot.Pictures)
+                {
+                    output.Write(pic.Type);
+                    WriteUtf8String(output, pic.MimeType);
+                    WriteUtf8String(output, pic.Description);
+                    output.Write(pic.Data.Length);
+                    output.Write(pic.Data);
+                }
+                output.Flush();
+                continue;
+            }
+
             using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             using var reader = new JemaReader(file);
             if (!reader.Layout.ChannelsPerTrack.SequenceEqual(stereoTracks)
@@ -113,6 +140,13 @@ void Serve()
         }
         output.Flush();
     }
+}
+
+static void WriteUtf8String(BinaryWriter output, string value)
+{
+    var bytes = Encoding.UTF8.GetBytes(value);
+    output.Write(bytes.Length);
+    output.Write(bytes);
 }
 
 static bool IsCodecError(Exception error) =>

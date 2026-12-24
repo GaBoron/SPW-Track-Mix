@@ -18,6 +18,7 @@
   <ItemGroup>
     <Reference Include="Jema" HintPath="$(JemaReferenceDir)/Jema.dll" />
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
+    <PackageReference Include="z440.atl.core" Version="7.23.0" />
     <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
   </ItemGroup>
   <Target Name="CopyRuntimeNotices" AfterTargets="Publish">

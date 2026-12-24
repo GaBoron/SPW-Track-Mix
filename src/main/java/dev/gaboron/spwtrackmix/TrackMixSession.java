@@ -332,7 +332,7 @@ final class TrackMixSession implements AutoCloseable {
         if (parent == null || !Files.isDirectory(parent)) {
             throw new IOException("导出目录不存在");
         }
-        AudioMetadata sourceMetadata = readSourceMetadata(request.track.path);
+        AudioMetadata sourceMetadata = readSourceMetadata(cache, request.track.path);
         if (request.mix.original()) {
             AudioMetadata metadata = sourceMetadata.withTrackMix(request.mix, request.entry, request.track.title);
             exportOriginalToFlac(request.track, target, metadata, task);
@@ -360,9 +360,9 @@ final class TrackMixSession implements AutoCloseable {
         throw new IOException("当前歌曲的音轨缓存已不存在，请重新分离后再导出");
     }
 
-    private static AudioMetadata readSourceMetadata(Path source) {
+    private static AudioMetadata readSourceMetadata(StemCache cache, Path source) {
         try {
-            return AudioMetadata.read(source);
+            return cache.readMetadata(source);
         } catch (IOException | RuntimeException error) {
             LOG.log(System.Logger.Level.WARNING, "Could not read source audio metadata from " + source, error);
             return AudioMetadata.EMPTY;
