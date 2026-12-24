@@ -56,6 +56,10 @@ final class FlacWriter implements AutoCloseable {
     private boolean closed;
 
     FlacWriter(Path destination, int sampleRate, long totalFrames, String title) throws IOException {
+        this(destination, sampleRate, totalFrames, AudioMetadata.ofTitle(title));
+    }
+
+    FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata) throws IOException {
         if (sampleRate < 8000 || sampleRate > 384000) {
             throw new IllegalArgumentException("不支持的 FLAC 采样率: " + sampleRate);
         }
@@ -80,7 +84,7 @@ final class FlacWriter implements AutoCloseable {
         try {
             this.channel = FileChannel.open(pending, StandardOpenOption.READ, StandardOpenOption.WRITE,
                     StandardOpenOption.TRUNCATE_EXISTING);
-            writeStreamHeader(title);
+            writeStreamHeader(metadata == null ? AudioMetadata.EMPTY : metadata);
         } catch (IOException | RuntimeException error) {
             cleanupPending();
             throw error;
@@ -168,13 +172,34 @@ final class FlacWriter implements AutoCloseable {
         }
     }
 
-    private void writeStreamHeader(String title) throws IOException {
-        String cleanTitle = title == null ? "" : title.strip();
-        boolean hasComment = !cleanTitle.isEmpty();
+    private void writeStreamHeader(AudioMetadata metadata) throws IOException {
+        var encodedComments = new java.util.ArrayList<byte[]>(metadata.comments().size());
+        long commentPayloadBytes = 4L + VENDOR.length + 4L;
+        for (AudioMetadata.Comment comment : metadata.comments()) {
+            if (!AudioMetadata.isValidVorbisKey(comment.key())) {
+                continue;
+            }
+            byte[] entry = (comment.key() + "=" + comment.value()).getBytes(StandardCharsets.UTF_8);
+            long needed = 4L + entry.length;
+            if (commentPayloadBytes + needed > AudioMetadata.MAX_BLOCK_BYTES) {
+                continue;
+            }
+            encodedComments.add(entry);
+            commentPayloadBytes += needed;
+        }
+        var extraBlocks = new java.util.ArrayList<AudioMetadata.MetadataBlock>(metadata.blocks().size());
+        for (AudioMetadata.MetadataBlock block : metadata.blocks()) {
+            if (block.type() >= 1 && block.type() <= 126 && block.data().length > 0
+                    && block.data().length <= AudioMetadata.MAX_BLOCK_BYTES) {
+                extraBlocks.add(block);
+            }
+        }
+        boolean hasComment = !encodedComments.isEmpty();
+        boolean hasAnyFollowing = hasComment || !extraBlocks.isEmpty();
 
         ByteBuffer header = ByteBuffer.allocate(4 + 4 + STREAMINFO_LENGTH).order(ByteOrder.BIG_ENDIAN);
         header.put((byte) 'f').put((byte) 'L').put((byte) 'a').put((byte) 'C');
-        header.put((byte) (hasComment ? 0 : 0x80));
+        header.put((byte) (hasAnyFollowing ? 0 : 0x80));
         putInt24(header, STREAMINFO_LENGTH);
         header.putShort((short) streamBlockSize);
         header.putShort((short) streamBlockSize);
@@ -190,22 +215,33 @@ final class FlacWriter implements AutoCloseable {
         writeFully(header);
 
         if (hasComment) {
-            byte[] comment = ("TITLE=" + cleanTitle).getBytes(StandardCharsets.UTF_8);
-            int length = 4 + VENDOR.length + 4 + 4 + comment.length;
-            if (length <= 0xFFFFFF) {
-                ByteBuffer block = ByteBuffer.allocate(4 + length).order(ByteOrder.LITTLE_ENDIAN);
-                block.put((byte) (0x80 | 4));
-                block.put((byte) (length >>> 16));
-                block.put((byte) (length >>> 8));
-                block.put((byte) length);
-                block.putInt(VENDOR.length);
-                block.put(VENDOR);
-                block.putInt(1);
-                block.putInt(comment.length);
-                block.put(comment);
-                block.flip();
-                writeFully(block);
+            int length = (int) commentPayloadBytes;
+            ByteBuffer block = ByteBuffer.allocate(4 + length).order(ByteOrder.LITTLE_ENDIAN);
+            block.put((byte) ((extraBlocks.isEmpty() ? 0x80 : 0) | 4));
+            block.put((byte) (length >>> 16));
+            block.put((byte) (length >>> 8));
+            block.put((byte) length);
+            block.putInt(VENDOR.length);
+            block.put(VENDOR);
+            block.putInt(encodedComments.size());
+            for (byte[] entry : encodedComments) {
+                block.putInt(entry.length);
+                block.put(entry);
             }
+            block.flip();
+            writeFully(block);
+        }
+
+        for (int i = 0; i < extraBlocks.size(); i++) {
+            AudioMetadata.MetadataBlock extra = extraBlocks.get(i);
+            byte[] data = extra.data();
+            boolean isLast = i == extraBlocks.size() - 1;
+            ByteBuffer blockHeader = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN);
+            blockHeader.put((byte) ((isLast ? 0x80 : 0) | extra.type()));
+            putInt24(blockHeader, data.length);
+            blockHeader.flip();
+            writeFully(blockHeader);
+            writeFully(ByteBuffer.wrap(data));
         }
     }
 

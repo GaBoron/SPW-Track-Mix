@@ -6,6 +6,7 @@ final class MixSettings {
     enum Preset { ORIGINAL, INSTRUMENTAL, VOCALS, CUSTOM }
 
     static final int STEMS = 6;
+    static final String[] STEM_KEYS = {"VOCALS", "DRUMS", "BASS", "GUITAR", "PIANO", "OTHER"};
     private static final int ALL = (1 << STEMS) - 1;
     private static final int VOCAL = 1;
     private static final int[] DEFAULT_LEVELS = {100, 100, 100, 100, 100, 100};
@@ -32,6 +33,10 @@ final class MixSettings {
         if ((muteMask() & bit) != 0 || (solo != 0 && (solo & bit) == 0)) {
             return 0;
         }
+        return configuredVolume(lane);
+    }
+
+    int configuredVolume(int lane) {
         return preset == Preset.CUSTOM ? volumes[lane] : 100;
     }
 

@@ -75,6 +75,7 @@ final class PcmChecks {
         mixerControlChecks();
         offlineMixerChecks();
         flacChecks();
+        metadataChecks();
         loudnessChecks();
         spectrumChecks();
         cacheChecks();
@@ -247,6 +248,490 @@ final class PcmChecks {
                 });
             }
         }
+    }
+
+    private static void metadataChecks() throws Exception {
+        Path temp = Files.createTempDirectory("spw-track-mix-meta-check-").toAbsolutePath().normalize();
+        try {
+            byte[] jpegMagic = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'};
+            byte[] pngMagic = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00};
+            byte[] pictureBlock = AudioMetadata.buildPictureBlock(3, "image/jpeg", "Cover", jpegMagic, 0, jpegMagic.length);
+            byte[] pngPictureBlock = AudioMetadata.buildPictureBlock(3, "image/png", "", pngMagic, 0, pngMagic.length);
+
+            // 1. FLAC source metadata + PICTURE + METADATA_BLOCK_PICTURE + re-export replacing old TRACKMIX_* tags.
+            var sourceComments = List.of(
+                    new AudioMetadata.Comment("TITLE", "星晴"),
+                    new AudioMetadata.Comment("ARTIST", "周杰伦"),
+                    new AudioMetadata.Comment("ARTIST", "Guest"),
+                    new AudioMetadata.Comment("ALBUM", "Jay"),
+                    new AudioMetadata.Comment("TRACKMIX_PRESET", "OLD"),
+                    new AudioMetadata.Comment("TRACKMIX_VOCALS_VOLUME", "5"),
+                    new AudioMetadata.Comment("REPLAYGAIN_TRACK_GAIN", "-6.2 dB"),
+                    new AudioMetadata.Comment("METADATA_BLOCK_PICTURE",
+                            java.util.Base64.getEncoder().encodeToString(pictureBlock)),
+                    new AudioMetadata.Comment("METADATA_BLOCK_PICTURE",
+                            java.util.Base64.getEncoder().encodeToString(pngPictureBlock)));
+            var sourceMeta = new AudioMetadata(sourceComments,
+                    List.of(new AudioMetadata.MetadataBlock(AudioMetadata.PICTURE_BLOCK_TYPE, pictureBlock)));
+            var pcm = new float[256 * 2];
+            for (int i = 0; i < 256; i++) {
+                pcm[i * 2] = (float) Math.sin(2 * Math.PI * i / 32.0) * 0.25f;
+                pcm[i * 2 + 1] = -pcm[i * 2];
+            }
+            Path sourceFlac = temp.resolve("source.flac");
+            try (var writer = new FlacWriter(sourceFlac, 48000, 256, sourceMeta)) {
+                writer.writeFrames(pcm, 256);
+                writer.finish();
+            }
+
+            AudioMetadata parsedFlac = AudioMetadata.read(sourceFlac);
+            require(parsedFlac.blocks().size() == 2,
+                    "expected deduplicated JPEG + PNG PICTURE blocks from FLAC, got " + parsedFlac.blocks().size());
+            require(parsedFlac.comments().stream().noneMatch(c -> c.key().equalsIgnoreCase("METADATA_BLOCK_PICTURE")),
+                    "METADATA_BLOCK_PICTURE should be promoted to a PICTURE block");
+
+            var customMix = MixSettings.DEFAULT.withVolume(0, 64).withVolume(1, 125).withMuted(0);
+            var loudnessStems = ByteBuffer.allocate(StemCache.BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN);
+            var loudnessRef = ByteBuffer.allocate(AudioFormat.FLOAT_FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            var analysis = new LoudnessProfile.Analysis(48000);
+            for (int frame = 0; frame < 4800; frame++) {
+                float s = (float) Math.sin(2 * Math.PI * 1000 * frame / 48000.0);
+                loudnessStems.putFloat(8, s * 0.2f).putFloat(12, s * 0.2f);
+                loudnessRef.putFloat(0, s * 0.4f).putFloat(4, s * 0.4f);
+                analysis.accept(loudnessStems, 0, loudnessRef, 0);
+            }
+            var entry = new StemCache.Entry(sourceFlac, 48000, 256,
+                    new float[]{0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, analysis.result(), true);
+            float expectedComp = entry.loudness().gainFor(customMix);
+            AudioMetadata enriched = parsedFlac.withTrackMix(customMix, entry, "Fallback Title");
+
+            Path exportedFlac = temp.resolve("exported.flac");
+            try (var writer = new FlacWriter(exportedFlac, 48000, 256, enriched)) {
+                writer.writeFrames(pcm, 256);
+                writer.finish();
+            }
+            AudioMetadata readBack = readFlacBlocks(exportedFlac);
+            require(readBack.blocks().size() == 2
+                            && java.util.Arrays.equals(readBack.blocks().get(0).data(), pictureBlock)
+                            && java.util.Arrays.equals(readBack.blocks().get(1).data(), pngPictureBlock),
+                    "exported FLAC did not preserve embedded PICTURE blocks");
+            require(values(readBack, "TITLE").equals(List.of("星晴")), "source TITLE should be kept");
+            require(values(readBack, "ARTIST").equals(List.of("周杰伦", "Guest")), "multi-value ARTIST lost");
+            require(values(readBack, "REPLAYGAIN_TRACK_GAIN").equals(List.of("-6.2 dB")), "custom source tag lost");
+            require(values(readBack, "TRACKMIX_MODE").equals(List.of("stems")), "TRACKMIX_MODE mismatch");
+            require(values(readBack, "TRACKMIX_PRESET").equals(List.of("CUSTOM")), "TRACKMIX_PRESET mismatch");
+            require(values(readBack, "TRACKMIX_LABEL").equals(List.of("混音")), "TRACKMIX_LABEL mismatch");
+            require(values(readBack, "TRACKMIX_SEPARATION").equals(List.of("quick")), "TRACKMIX_SEPARATION mismatch");
+            require(values(readBack, "TRACKMIX_MODEL_ID").equals(List.of(CacheFileName.CURRENT_MODEL)),
+                    "TRACKMIX_MODEL_ID mismatch");
+            require(values(readBack, "TRACKMIX_LOUDNESS_GAIN")
+                            .equals(List.of(String.format(java.util.Locale.ROOT, "%.4f", expectedComp))),
+                    "TRACKMIX_LOUDNESS_GAIN mismatch");
+            require(values(readBack, "TRACKMIX_VOCALS_VOLUME").equals(List.of("0"))
+                            && values(readBack, "TRACKMIX_VOCALS_FADER").equals(List.of("64"))
+                            && values(readBack, "TRACKMIX_VOCALS_MUTE").equals(List.of("true"))
+                            && values(readBack, "TRACKMIX_VOCALS_SOLO").equals(List.of("false"))
+                            && values(readBack, "TRACKMIX_VOCALS_GAIN").equals(List.of("0.0000")),
+                    "muted custom vocals metadata mismatch");
+            require(values(readBack, "TRACKMIX_DRUMS_VOLUME").equals(List.of("125"))
+                            && values(readBack, "TRACKMIX_DRUMS_FADER").isEmpty()
+                            && values(readBack, "TRACKMIX_DRUMS_MUTE").equals(List.of("false"))
+                            && values(readBack, "TRACKMIX_DRUMS_GAIN")
+                            .equals(List.of(String.format(java.util.Locale.ROOT, "%.4f", 1.25f * expectedComp))),
+                    "boosted drums metadata mismatch");
+
+            // Original preset omits per-stem GAIN and fills fallback TITLE when missing.
+            AudioMetadata origMeta = AudioMetadata.EMPTY.withTrackMix(MixSettings.DEFAULT, entry, "Fallback Song");
+            require(values(origMeta, "TITLE").equals(List.of("Fallback Song"))
+                            && values(origMeta, "TRACKMIX_MODE").equals(List.of("original"))
+                            && values(origMeta, "TRACKMIX_VOCALS_VOLUME").equals(List.of("100"))
+                            && values(origMeta, "TRACKMIX_VOCALS_GAIN").isEmpty(),
+                    "original preset metadata mismatch");
+
+            // 2. ID3v2.4 MP3 metadata (UTF-8, TRCK pair, TCON numeric, TXXX, COMM, USLT, APIC, skip iTun*).
+            Path mp3 = temp.resolve("sample.mp3");
+            Files.write(mp3, buildId3v24(jpegMagic));
+            AudioMetadata parsedMp3 = AudioMetadata.read(mp3);
+            require(values(parsedMp3, "TITLE").equals(List.of("青花瓷"))
+                            && values(parsedMp3, "ARTIST").equals(List.of("周杰伦", "方文山"))
+                            && values(parsedMp3, "TRACKNUMBER").equals(List.of("3"))
+                            && values(parsedMp3, "TRACKTOTAL").equals(List.of("11"))
+                            && values(parsedMp3, "GENRE").equals(List.of("Pop"))
+                            && values(parsedMp3, "MOOD_TAG").equals(List.of("Calm"))
+                            && values(parsedMp3, "LYRICS").equals(List.of("素胚勾勒"))
+                            && values(parsedMp3, "COMMENT").equals(List.of("User note"))
+                            && parsedMp3.comments().stream().noneMatch(c -> c.key().startsWith("ITUN"))
+                            && parsedMp3.blocks().size() == 1,
+                    "ID3v2.4 metadata mismatch: " + parsedMp3.comments());
+
+            // 3. ID3v2.3 with UTF-16 BOM + TYER/TDAT + ID3v1 fallback.
+            Path mp3v23 = temp.resolve("v23.mp3");
+            Files.write(mp3v23, buildId3v23());
+            AudioMetadata parsedV23 = AudioMetadata.read(mp3v23);
+            require(values(parsedV23, "TITLE").equals(List.of("晴天"))
+                            && values(parsedV23, "DATE").equals(List.of("2003-07-31")),
+                    "ID3v2.3 metadata mismatch: " + parsedV23.comments());
+
+            Path mp3v1 = temp.resolve("v1.mp3");
+            Files.write(mp3v1, buildId3v1());
+            AudioMetadata parsedV1 = AudioMetadata.read(mp3v1);
+            require(values(parsedV1, "TITLE").equals(List.of("Old Track"))
+                            && values(parsedV1, "ARTIST").equals(List.of("Artist"))
+                            && values(parsedV1, "TRACKNUMBER").equals(List.of("7"))
+                            && values(parsedV1, "GENRE").equals(List.of("Rock")),
+                    "ID3v1 fallback mismatch: " + parsedV1.comments());
+
+            // 4. Ogg Opus metadata with OpusTags and METADATA_BLOCK_PICTURE.
+            Path opus = temp.resolve("sample.opus");
+            Files.write(opus, buildOggOpus(pictureBlock));
+            AudioMetadata parsedOpus = AudioMetadata.read(opus);
+            require(values(parsedOpus, "TITLE").equals(List.of("Opus Song"))
+                            && values(parsedOpus, "ARTIST").equals(List.of("Opus Artist"))
+                            && parsedOpus.blocks().size() == 1
+                            && java.util.Arrays.equals(parsedOpus.blocks().getFirst().data(), pictureBlock),
+                    "Ogg Opus metadata mismatch: " + parsedOpus.comments());
+
+            // 5. MP4 / M4A metadata (moov/udta/meta/ilst, trkn, disk, gnre, covr, freeform ----, skip iTun*).
+            Path m4a = temp.resolve("sample.m4a");
+            Files.write(m4a, buildMp4(jpegMagic));
+            AudioMetadata parsedM4a = AudioMetadata.read(m4a);
+            require(values(parsedM4a, "TITLE").equals(List.of("七里香"))
+                            && values(parsedM4a, "ARTIST").equals(List.of("Jay Chou"))
+                            && values(parsedM4a, "TRACKNUMBER").equals(List.of("2"))
+                            && values(parsedM4a, "TRACKTOTAL").equals(List.of("10"))
+                            && values(parsedM4a, "DISCNUMBER").equals(List.of("1"))
+                            && values(parsedM4a, "DISCTOTAL").equals(List.of("2"))
+                            && values(parsedM4a, "GENRE").equals(List.of("Pop"))
+                            && values(parsedM4a, "CUSTOM_TAG").equals(List.of("Hello"))
+                            && parsedM4a.comments().stream().noneMatch(c -> c.key().startsWith("ITUN"))
+                            && parsedM4a.blocks().size() == 1,
+                    "MP4 metadata mismatch: " + parsedM4a.comments());
+
+            // 6. WAV LIST/INFO and WAV with embedded id3 chunk (id3 takes precedence).
+            Path wavInfo = temp.resolve("info.wav");
+            Files.write(wavInfo, buildWavWithInfo());
+            AudioMetadata parsedWavInfo = AudioMetadata.read(wavInfo);
+            require(values(parsedWavInfo, "TITLE").equals(List.of("Wave Info"))
+                            && values(parsedWavInfo, "ARTIST").equals(List.of("Wave Artist")),
+                    "WAV LIST/INFO mismatch: " + parsedWavInfo.comments());
+
+            Path wavId3 = temp.resolve("id3.wav");
+            Files.write(wavId3, buildWavWithInfoAndId3());
+            AudioMetadata parsedWavId3 = AudioMetadata.read(wavId3);
+            require(values(parsedWavId3, "TITLE").equals(List.of("晴天"))
+                            && values(parsedWavId3, "DATE").equals(List.of("2003-07-31")),
+                    "WAV id3 chunk should take precedence over LIST/INFO: " + parsedWavId3.comments());
+
+            // 7. APEv2 footer metadata + Cover Art (Front).
+            Path ape = temp.resolve("sample.wv");
+            Files.write(ape, buildApev2(pngMagic));
+            AudioMetadata parsedApe = AudioMetadata.read(ape);
+            require(values(parsedApe, "TITLE").equals(List.of("APE Song"))
+                            && values(parsedApe, "ALBUMARTIST").equals(List.of("APE AA"))
+                            && values(parsedApe, "DATE").equals(List.of("2024"))
+                            && parsedApe.blocks().size() == 1,
+                    "APEv2 metadata mismatch: " + parsedApe.comments());
+        } finally {
+            try (var stream = Files.walk(temp)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private static List<String> values(AudioMetadata metadata, String key) {
+        return metadata.comments().stream()
+                .filter(c -> c.key().equalsIgnoreCase(key))
+                .map(AudioMetadata.Comment::value)
+                .toList();
+    }
+
+    private static AudioMetadata readFlacBlocks(Path path) throws IOException {
+        byte[] file = Files.readAllBytes(path);
+        require(file[0] == 'f' && file[1] == 'L' && file[2] == 'a' && file[3] == 'C', "missing fLaC marker");
+        int pos = 4;
+        boolean last = false;
+        var comments = new ArrayList<AudioMetadata.Comment>();
+        var blocks = new ArrayList<AudioMetadata.MetadataBlock>();
+        while (!last) {
+            int header = file[pos++] & 0xFF;
+            last = (header & 0x80) != 0;
+            int type = header & 0x7F;
+            int len = ((file[pos++] & 0xFF) << 16) | ((file[pos++] & 0xFF) << 8) | (file[pos++] & 0xFF);
+            if (type == 4) {
+                var bb = ByteBuffer.wrap(file, pos, len).order(ByteOrder.LITTLE_ENDIAN);
+                int vendorLen = bb.getInt();
+                bb.position(bb.position() + vendorLen);
+                int count = bb.getInt();
+                for (int i = 0; i < count; i++) {
+                    int entryLen = bb.getInt();
+                    byte[] raw = new byte[entryLen];
+                    bb.get(raw);
+                    String entry = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+                    int eq = entry.indexOf('=');
+                    comments.add(new AudioMetadata.Comment(entry.substring(0, eq), entry.substring(eq + 1)));
+                }
+            } else if (type == 6) {
+                blocks.add(new AudioMetadata.MetadataBlock(6, java.util.Arrays.copyOfRange(file, pos, pos + len)));
+            }
+            pos += len;
+        }
+        return new AudioMetadata(comments, blocks);
+    }
+
+    private static byte[] synchsafe(int value) {
+        return new byte[]{
+                (byte) ((value >>> 21) & 0x7F),
+                (byte) ((value >>> 14) & 0x7F),
+                (byte) ((value >>> 7) & 0x7F),
+                (byte) (value & 0x7F)
+        };
+    }
+
+    private static byte[] id3Frame(int major, String id, byte[] payload) {
+        var out = new java.io.ByteArrayOutputStream();
+        byte[] idBytes = id.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        out.writeBytes(idBytes);
+        if (major == 4) {
+            out.writeBytes(synchsafe(payload.length));
+        } else {
+            out.writeBytes(ByteBuffer.allocate(4).putInt(payload.length).array());
+        }
+        out.write(0);
+        out.write(0);
+        out.writeBytes(payload);
+        return out.toByteArray();
+    }
+
+    private static byte[] utf8TextPayload(String... values) {
+        var out = new java.io.ByteArrayOutputStream();
+        out.write(3);
+        for (int i = 0; i < values.length; i++) {
+            if (i > 0) out.write(0);
+            out.writeBytes(values[i].getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] buildId3v24(byte[] jpeg) {
+        var frames = new java.io.ByteArrayOutputStream();
+        frames.writeBytes(id3Frame(4, "TIT2", utf8TextPayload("青花瓷")));
+        frames.writeBytes(id3Frame(4, "TPE1", utf8TextPayload("周杰伦", "方文山")));
+        frames.writeBytes(id3Frame(4, "TRCK", utf8TextPayload("3/11")));
+        frames.writeBytes(id3Frame(4, "TCON", utf8TextPayload("(13)")));
+        frames.writeBytes(id3Frame(4, "TXXX", utf8TextPayload("Mood Tag", "Calm")));
+        frames.writeBytes(id3Frame(4, "TXXX", utf8TextPayload("iTunSMPB", "0 0 0")));
+        var uslt = new java.io.ByteArrayOutputStream();
+        uslt.write(3);
+        uslt.writeBytes("zho".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        uslt.write(0);
+        uslt.writeBytes("素胚勾勒".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        frames.writeBytes(id3Frame(4, "USLT", uslt.toByteArray()));
+        var comm = new java.io.ByteArrayOutputStream();
+        comm.write(3);
+        comm.writeBytes("eng".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        comm.write(0);
+        comm.writeBytes("User note".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        frames.writeBytes(id3Frame(4, "COMM", comm.toByteArray()));
+        var apic = new java.io.ByteArrayOutputStream();
+        apic.write(3);
+        apic.writeBytes("image/jpeg".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        apic.write(0);
+        apic.write(3);
+        apic.write(0);
+        apic.writeBytes(jpeg);
+        frames.writeBytes(id3Frame(4, "APIC", apic.toByteArray()));
+        byte[] body = frames.toByteArray();
+        var tag = new java.io.ByteArrayOutputStream();
+        tag.writeBytes("ID3".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        tag.write(4);
+        tag.write(0);
+        tag.write(0);
+        tag.writeBytes(synchsafe(body.length));
+        tag.writeBytes(body);
+        return tag.toByteArray();
+    }
+
+    private static byte[] buildId3v23() {
+        var frames = new java.io.ByteArrayOutputStream();
+        var tit2 = new java.io.ByteArrayOutputStream();
+        tit2.write(1);
+        tit2.writeBytes("晴天".getBytes(java.nio.charset.StandardCharsets.UTF_16));
+        frames.writeBytes(id3Frame(3, "TIT2", tit2.toByteArray()));
+        frames.writeBytes(id3Frame(3, "TYER", utf8TextPayload("2003")));
+        frames.writeBytes(id3Frame(3, "TDAT", utf8TextPayload("3107")));
+        byte[] body = frames.toByteArray();
+        var tag = new java.io.ByteArrayOutputStream();
+        tag.writeBytes("ID3".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        tag.write(3);
+        tag.write(0);
+        tag.write(0);
+        tag.writeBytes(synchsafe(body.length));
+        tag.writeBytes(body);
+        return tag.toByteArray();
+    }
+
+    private static byte[] buildId3v1() {
+        byte[] tag = new byte[128];
+        System.arraycopy("TAG".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, tag, 0, 3);
+        System.arraycopy("Old Track".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, tag, 3, 9);
+        System.arraycopy("Artist".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, tag, 33, 6);
+        tag[125] = 0;
+        tag[126] = 7;
+        tag[127] = 17; // Rock
+        return tag;
+    }
+
+    private static byte[] oggPage(byte headerType, int serial, int sequence, byte[] packet) {
+        var segs = new java.io.ByteArrayOutputStream();
+        int rem = packet.length;
+        while (rem >= 255) {
+            segs.write(255);
+            rem -= 255;
+        }
+        segs.write(rem);
+        byte[] lacing = segs.toByteArray();
+        var bb = ByteBuffer.allocate(27 + lacing.length + packet.length).order(ByteOrder.LITTLE_ENDIAN);
+        bb.put("OggS".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        bb.put((byte) 0).put(headerType).putLong(0).putInt(serial).putInt(sequence).putInt(0);
+        bb.put((byte) lacing.length).put(lacing).put(packet);
+        return bb.array();
+    }
+
+    private static byte[] buildOggOpus(byte[] pictureBlock) {
+        var comment = new java.io.ByteArrayOutputStream();
+        comment.writeBytes("OpusTags".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        byte[] vendor = "test".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        comment.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(vendor.length).array());
+        comment.writeBytes(vendor);
+        String[] entries = {
+                "TITLE=Opus Song",
+                "ARTIST=Opus Artist",
+                "METADATA_BLOCK_PICTURE=" + java.util.Base64.getEncoder().encodeToString(pictureBlock)
+        };
+        comment.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(entries.length).array());
+        for (String e : entries) {
+            byte[] b = e.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            comment.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(b.length).array());
+            comment.writeBytes(b);
+        }
+        var out = new java.io.ByteArrayOutputStream();
+        out.writeBytes(oggPage((byte) 2, 1, 0, "OpusHead".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)));
+        out.writeBytes(oggPage((byte) 0, 1, 1, comment.toByteArray()));
+        return out.toByteArray();
+    }
+
+    private static byte[] mp4Box(String type, byte[] content) {
+        var bb = ByteBuffer.allocate(8 + content.length).order(ByteOrder.BIG_ENDIAN);
+        bb.putInt(8 + content.length);
+        bb.put(type.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        bb.put(content);
+        return bb.array();
+    }
+
+    private static byte[] mp4Data(int dataType, byte[] value) {
+        var bb = ByteBuffer.allocate(8 + value.length).order(ByteOrder.BIG_ENDIAN);
+        bb.putInt(dataType).putInt(0).put(value);
+        return mp4Box("data", bb.array());
+    }
+
+    private static byte[] buildMp4(byte[] jpeg) {
+        var ilst = new java.io.ByteArrayOutputStream();
+        ilst.writeBytes(mp4Box("\u00A9nam", mp4Data(1, "七里香".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        ilst.writeBytes(mp4Box("\u00A9ART", mp4Data(1, "Jay Chou".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+        ilst.writeBytes(mp4Box("trkn", mp4Data(0, new byte[]{0, 0, 0, 2, 0, 10, 0, 0})));
+        ilst.writeBytes(mp4Box("disk", mp4Data(0, new byte[]{0, 0, 0, 1, 0, 2})));
+        ilst.writeBytes(mp4Box("gnre", mp4Data(0, new byte[]{0, 14}))); // 1-based Pop (13 + 1)
+        ilst.writeBytes(mp4Box("covr", mp4Data(13, jpeg)));
+        byte[] customMean = new byte[4 + "com.apple.iTunes".length()];
+        System.arraycopy("com.apple.iTunes".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, customMean, 4, 16);
+        byte[] customName = new byte[4 + "Custom Tag".length()];
+        System.arraycopy("Custom Tag".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, customName, 4, 10);
+        var freeform = new java.io.ByteArrayOutputStream();
+        freeform.writeBytes(mp4Box("mean", customMean));
+        freeform.writeBytes(mp4Box("name", customName));
+        freeform.writeBytes(mp4Data(1, "Hello".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        ilst.writeBytes(mp4Box("----", freeform.toByteArray()));
+
+        byte[] ignoredName = new byte[4 + "iTunSMPB".length()];
+        System.arraycopy("iTunSMPB".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1), 0, ignoredName, 4, 8);
+        var ignored = new java.io.ByteArrayOutputStream();
+        ignored.writeBytes(mp4Box("mean", customMean));
+        ignored.writeBytes(mp4Box("name", ignoredName));
+        ignored.writeBytes(mp4Data(1, "0 0 0".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        ilst.writeBytes(mp4Box("----", ignored.toByteArray()));
+
+        var meta = new java.io.ByteArrayOutputStream();
+        meta.writeBytes(new byte[4]);
+        meta.writeBytes(mp4Box("ilst", ilst.toByteArray()));
+        byte[] moov = mp4Box("moov", mp4Box("udta", mp4Box("meta", meta.toByteArray())));
+        var out = new java.io.ByteArrayOutputStream();
+        out.writeBytes(mp4Box("ftyp", "M4A \0\0\0\0".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)));
+        out.writeBytes(moov);
+        return out.toByteArray();
+    }
+
+    private static byte[] wavChunk(String id, byte[] payload) {
+        int pad = payload.length & 1;
+        var bb = ByteBuffer.allocate(8 + payload.length + pad).order(ByteOrder.LITTLE_ENDIAN);
+        bb.put(id.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        bb.putInt(payload.length).put(payload);
+        if (pad == 1) bb.put((byte) 0);
+        return bb.array();
+    }
+
+    private static byte[] buildWavWithInfo() {
+        var info = new java.io.ByteArrayOutputStream();
+        info.writeBytes("INFO".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        info.writeBytes(wavChunk("INAM", "Wave Info\0".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        info.writeBytes(wavChunk("IART", "Wave Artist\0".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        byte[] list = wavChunk("LIST", info.toByteArray());
+        var bb = ByteBuffer.allocate(12 + list.length).order(ByteOrder.LITTLE_ENDIAN);
+        bb.put("RIFF".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)).putInt(4 + list.length);
+        bb.put("WAVE".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)).put(list);
+        return bb.array();
+    }
+
+    private static byte[] buildWavWithInfoAndId3() {
+        var info = new java.io.ByteArrayOutputStream();
+        info.writeBytes("INFO".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        info.writeBytes(wavChunk("INAM", "Ignored Info\0".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        byte[] list = wavChunk("LIST", info.toByteArray());
+        byte[] id3 = wavChunk("id3 ", buildId3v23());
+        var bb = ByteBuffer.allocate(12 + list.length + id3.length).order(ByteOrder.LITTLE_ENDIAN);
+        bb.put("RIFF".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)).putInt(4 + list.length + id3.length);
+        bb.put("WAVE".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)).put(list).put(id3);
+        return bb.array();
+    }
+
+    private static byte[] buildApev2(byte[] png) {
+        var items = new java.io.ByteArrayOutputStream();
+        writeApeItem(items, 0, "Title", "APE Song".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        writeApeItem(items, 0, "Album Artist", "APE AA".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        writeApeItem(items, 0, "Year", "2024".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var cover = new java.io.ByteArrayOutputStream();
+        cover.writeBytes("cover.png\0".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        cover.writeBytes(png);
+        writeApeItem(items, 1, "Cover Art (Front)", cover.toByteArray());
+        byte[] itemBytes = items.toByteArray();
+        var footer = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
+        footer.put("APETAGEX".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        footer.putInt(2000).putInt(itemBytes.length + 32).putInt(4).putInt(0).putLong(0);
+        var out = new java.io.ByteArrayOutputStream();
+        out.writeBytes(itemBytes);
+        out.writeBytes(footer.array());
+        return out.toByteArray();
+    }
+
+    private static void writeApeItem(java.io.ByteArrayOutputStream out, int itemType, String key, byte[] value) {
+        out.writeBytes(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(value.length).putInt(itemType << 1).array());
+        out.writeBytes(key.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+        out.write(0);
+        out.writeBytes(value);
     }
 
     private static void verifyFlac(Path path, int expectedRate, float[] input, int expectedFrames, String expectedTitle)
