@@ -5,7 +5,7 @@ import java.lang.reflect.Method;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
-/** Resolves the current file decoder from the Steam 1.20.0 playback graph. */
+/** Resolves the current file decoder from the Steam 1.21.0 playback graph. */
 final class HostPlaybackSource {
     private final Field service;
     private final Method player;

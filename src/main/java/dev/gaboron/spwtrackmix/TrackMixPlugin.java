@@ -14,7 +14,7 @@ import java.util.List;
 
 public final class TrackMixPlugin extends SpwPlugin {
     private static final System.Logger LOG = System.getLogger(TrackMixPlugin.class.getName());
-    private static final String SUPPORTED_SPW_VERSION = "1.20.0";
+    private static final String SUPPORTED_SPW_VERSION = "1.21.0";
     private static final String BASS_BINDING = "com.moriafly.bass.BASS";
     // The local file factory in the Steam host.
     private static final String CREATE_FILE_STREAM = "\u037f";

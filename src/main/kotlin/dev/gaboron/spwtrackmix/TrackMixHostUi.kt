@@ -88,8 +88,8 @@ private fun resolveNavigationCaller(navigation: Method): Class<*> {
     val owner = navigation.declaringClass.name.replace('.', '/')
     val descriptor = MethodType.methodType(navigation.returnType, navigation.parameterTypes).toMethodDescriptorString()
     val classFile = ClassFile.of()
-    // Steam 1.20.0 uses different callers for AppNavigation on its public and earlier alpha builds.
-    val matches = listOf("androidx.compose.ui.\u01bc", "androidx.compose.ui.\u1001").flatMap { caller ->
+    // Steam 1.21.0 invokes AppNavigation from ComposableSingletons$NavigationContent_desktopKt.
+    val matches = listOf("androidx.compose.ui.\u090e").flatMap { caller ->
         val resource = caller.replace('.', '/') + ".class"
         val model = loader.getResourceAsStream(resource)?.use { classFile.parse(it.readAllBytes()) }
             ?: return@flatMap emptyList()
@@ -111,12 +111,8 @@ private fun resolveMenuBuilder(loader: ClassLoader): Method {
         "Lcom/xuncorp/voxzen/ui/navigation/Navigator;Ljava/awt/datatransfer/Clipboard;" +
         "Lcom/xuncorp/voxzen/service/PlaybackLyricsContent;Ljava/lang/String;" +
         "Landroidx/compose/runtime/State;Lcom/moriafly/salt/ui/popup/PopupMenuScope;)Lkotlin/Unit;"
-    // Steam 1.20.0 builds use different obfuscated class names for the same playback menu.
-    try {
-        return resolve(loader, "androidx.compose.ui.\u0f4d", "\u037f", descriptor)
-    } catch (_: ReflectiveOperationException) {
-        return resolve(loader, "androidx.compose.ui.\u0a87", "\u037f", descriptor)
-    }
+    // Steam 1.21.0 PlayerMoreMenuFlyout playback menu builder.
+    return resolve(loader, "androidx.compose.ui.\u0169", "\u037f", descriptor)
 }
 
 private fun resolve(loader: ClassLoader, owner: String, name: String, descriptor: String): Method {

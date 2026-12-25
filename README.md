@@ -6,7 +6,7 @@ SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台�
 
 ## 安装
 
-- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.20.0（Workshop API dev24）**。
+- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.21.0（Workshop API dev24）**。
 - **分离环境**需安装带 Py Launcher 的 **64 位 Python 3.13**。可用 `py -3.13 --version` 检查启动器能否找到 Python。
 - **首次分离**需联网下载约 700 MB 的模型并安装独立推理环境。CUDA 环境还需数 GiB 磁盘空间。环境和模型准备好后，歌曲分离与混音都可离线使用。
 
