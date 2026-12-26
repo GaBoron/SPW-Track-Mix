@@ -2,11 +2,11 @@
 
 SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台将本地歌曲分离为人声、鼓组、贝斯、吉他、钢琴和其他乐器。播放时可以直接用本地缓存混音，独立调节每条音轨的音量、静音或独奏。
 
-[![v0.2.3](docs/badges/release.svg)](https://github.com/GaBoron/SPW-Track-Mix/releases/tag/v0.2.3) [![源码 SPW 1.21.0](docs/badges/spw-121.svg)](#安装) ![Python 3.13](docs/badges/python.svg) [![六轨混音](docs/badges/mix.svg)](#分离与混音) [![AMLL 联动](docs/badges/amll.svg)](#amll-联动) [![构建指南](docs/badges/build.svg)](#源码构建) [![问题反馈](docs/badges/issues.svg)](https://github.com/GaBoron/SPW-Track-Mix/issues)
+[![v0.2.3](docs/badges/release.svg)](https://github.com/GaBoron/SPW-Track-Mix/releases/tag/v0.2.3) [![SPW 1.21.0](docs/badges/spw-121.svg)](#安装) ![Python 3.13](docs/badges/python.svg) [![六轨混音](docs/badges/mix.svg)](#分离与混音) [![AMLL 联动](docs/badges/amll.svg)](#amll-联动) [![构建指南](docs/badges/build.svg)](#源码构建) [![问题反馈](docs/badges/issues.svg)](https://github.com/GaBoron/SPW-Track-Mix/issues)
 
 ## 安装
 
-- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.21.0（Workshop API dev24）**。
+- **播放器**需使用 Windows x64 上的 **Steam 版 SPW 1.21.0**。
 - **分离环境**需安装带 Py Launcher 的 **64 位 Python 3.13**。可用 `py -3.13 --version` 检查启动器能否找到 Python。
 - **首次分离**需联网下载约 700 MB 的模型并安装独立推理环境。CUDA 环境还需数 GiB 磁盘空间。环境和模型准备好后，歌曲分离与混音都可离线使用。
 
