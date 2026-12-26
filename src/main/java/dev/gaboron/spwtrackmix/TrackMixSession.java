@@ -7,10 +7,12 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -66,13 +68,19 @@ final class TrackMixSession implements AutoCloseable {
     private final Supplier<Track> currentTrack;
     private final PlaybackSource playbackSource;
     private final StemCache.Fingerprint fingerprint;
+    private final LongSupplier cacheLimitBytes;
     private final StemCache cache;
     private final PythonEngine engine;
     private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(
             task -> thread(task, "Track Mix state"));
     private final ScheduledExecutorService preloader = Executors.newSingleThreadScheduledExecutor(
             task -> thread(task, "Track Mix preload"));
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> thread(task, "Track Mix worker"));
+    private volatile Thread workerThread;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = thread(task, "Track Mix worker");
+        workerThread = thread;
+        return thread;
+    });
     private final TrackMixJobs jobs = new TrackMixJobs(worker, this::refreshStorage);
     private final AtomicLong cacheRevision = new AtomicLong();
     private final Object configurationLock = new Object();
@@ -100,10 +108,16 @@ final class TrackMixSession implements AutoCloseable {
     }
 
     TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource, StemCache.Fingerprint fingerprint) {
+        this(data, currentTrack, playbackSource, fingerprint, null);
+    }
+
+    TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource,
+                    StemCache.Fingerprint fingerprint, LongSupplier cacheLimitBytes) {
         this.data = data;
         this.currentTrack = currentTrack;
         this.playbackSource = playbackSource;
         this.fingerprint = fingerprint == null ? path -> bass().fingerprint(path) : fingerprint;
+        this.cacheLimitBytes = cacheLimitBytes == null ? () -> options.cacheBytes() : cacheLimitBytes;
         config = data.resolve("settings.properties");
         defaultCacheDirectory = data.resolve("cache").toAbsolutePath().normalize();
         options = saved = TrackMixOptions.read(config);
@@ -305,11 +319,27 @@ final class TrackMixSession implements AutoCloseable {
             queued = jobs.export(request.track.title,
                     task -> exportFlac(request, target, task),
                     finished,
-                    digest == null ? null : () -> cache.unpinDigest(digest));
+                    digest == null ? null : () -> releaseExportPin(digest));
             return queued;
         } finally {
             if (!queued && digest != null) {
-                cache.unpinDigest(digest);
+                releaseExportPin(digest);
+            }
+        }
+    }
+
+    private void releaseExportPin(String digest) {
+        if (!cache.unpinDigest(digest) || closed) {
+            return;
+        }
+        if (Thread.currentThread() == workerThread) {
+            // TrackMixJobs.finish refreshes storage immediately after cleanup.
+            enforceLimit(false);
+        } else {
+            try {
+                worker.execute(this::enforceLimit);
+            } catch (RejectedExecutionException ignored) {
+                // Session is shutting down.
             }
         }
     }
@@ -533,7 +563,7 @@ final class TrackMixSession implements AutoCloseable {
             StemCache.Entry entry;
             try {
                 entry = cache.publish(selected.identity, selected.track.title, format.rate(), format.frames(), output, input, staging,
-                        options.cacheBytes(), quick, task, decoder::fingerprint);
+                        cacheLimitBytes.getAsLong(), quick, task, decoder::fingerprint);
             } catch (IOException error) {
                 cacheRevision.incrementAndGet();
                 throw error;
@@ -683,12 +713,18 @@ final class TrackMixSession implements AutoCloseable {
     }
 
     private void enforceLimit() {
+        enforceLimit(true);
+    }
+
+    private void enforceLimit(boolean refresh) {
+        if (closed) {
+            return;
+        }
         try {
-            // Drop published windows before any eviction.
-            if (cache.size() > options.cacheBytes()) {
-                bypassCurrent("");
+            long limit = cacheLimitBytes.getAsLong();
+            if (cache.size() > limit) {
                 try {
-                    cache.evict(options.cacheBytes(), null);
+                    cache.evict(limit, this::activeCachePath);
                 } finally {
                     cacheRevision.incrementAndGet();
                 }
@@ -696,8 +732,15 @@ final class TrackMixSession implements AutoCloseable {
         } catch (IOException error) {
             notice = display(error);
         } finally {
-            refreshStorage();
+            if (refresh && !closed) {
+                refreshStorage();
+            }
         }
+    }
+
+    private Path activeCachePath() {
+        var entry = playback.entry();
+        return entry == null ? null : entry.path();
     }
 
     private void initializeCache() {

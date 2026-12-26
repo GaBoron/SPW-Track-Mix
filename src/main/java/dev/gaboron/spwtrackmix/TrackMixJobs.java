@@ -143,10 +143,10 @@ final class TrackMixJobs implements AutoCloseable {
 
     private void finish(Job job, Result result) {
         try {
-            refreshStorage.run();
+            if (job.cleanup != null) job.cleanup.run();
         } finally {
             try {
-                if (job.cleanup != null) job.cleanup.run();
+                refreshStorage.run();
             } finally {
                 synchronized (this) {
                     notice = job.title + " · " + result.message;

@@ -79,6 +79,7 @@ final class PcmChecks {
         loudnessChecks();
         spectrumChecks();
         cacheChecks();
+        exportEvictionChecks();
         cacheMigrationChecks();
         playbackSessionChecks();
         amllNavigationChecks();
@@ -980,10 +981,10 @@ final class PcmChecks {
             // Pinned digests survive eviction until unpinned, and reference counts stack cleanly.
             cache.pinDigest(otherIdentity.digest());
             cache.pinDigest(otherIdentity.digest());
-            cache.evict(0, null);
+            cache.evict(0, (Path) null);
             require(Files.isRegularFile(second.path()), "pinned cache entry was evicted");
-            cache.unpinDigest(otherIdentity.digest());
-            cache.evict(0, null);
+            require(!cache.unpinDigest(otherIdentity.digest()), "unpinDigest reported final release while still pinned");
+            cache.evict(0, (Path) null);
             require(Files.isRegularFile(second.path()), "still-pinned cache entry was evicted after one release");
 
             // Moving the cache root resolves the migrated entry even when the old path differs.
@@ -991,7 +992,8 @@ final class PcmChecks {
             Path migratedFile = migratedRoot.resolve(second.path().getFileName());
             Files.copy(second.path(), migratedFile);
             cache.changeRoot(migratedRoot);
-            cache.unpinDigest(otherIdentity.digest());
+            require(cache.unpinDigest(otherIdentity.digest()), "unpinDigest did not report final release");
+            require(!cache.unpinDigest(otherIdentity.digest()), "unpinDigest reported release for an unpinned digest");
             var oldRequest = new TrackMixSession.ExportRequest(
                     new TrackMixSession.Track(other, "Other", "id-other"),
                     otherIdentity, second, MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS),
@@ -1001,10 +1003,18 @@ final class PcmChecks {
                             && otherIdentity.digest().equals(CacheFileName.parse(resolved.path()).digest())
                             && resolved.rate() == 48000 && resolved.frames() == cacheFrames,
                     "export did not resolve the migrated cache entry");
-            cache.evict(0, null);
+            cache.evict(0, (Path) null);
             require(!Files.exists(resolved.path()) && Files.isRegularFile(second.path()),
                     "unpinned entry was not eligible for eviction after release");
+            // Protected active path counts toward the limit while surviving eviction.
             cache.changeRoot(cacheDir);
+            var kept = cache.publish(identity, 48000, cacheFrames, raw, null, directory, Long.MAX_VALUE, false);
+            Files.setLastModifiedTime(kept.path(), java.nio.file.attribute.FileTime.fromMillis(1_000));
+            Files.setLastModifiedTime(second.path(), java.nio.file.attribute.FileTime.fromMillis(2_000));
+            cache.evict(Files.size(kept.path()), kept.path());
+            require(Files.isRegularFile(kept.path()) && !Files.exists(second.path()),
+                    "evict did not preserve the active file while trimming older/other entries to the limit");
+            second = cache.publish(otherIdentity, 48000, cacheFrames, raw, null, directory, size, false);
             bytes = Files.readAllBytes(second.path());
             // The revision 1 header and six channel-count fields occupy the first 60 bytes.
             bytes[60] ^= 1;
@@ -1023,6 +1033,106 @@ final class PcmChecks {
             require(!identity.digest().equals(StemCache.Identity.readLegacy(source).digest()), "source checksum did not change");
         } finally {
             WindowsRecycle.recycle(directory);
+        }
+    }
+
+    private static void exportEvictionChecks() throws Exception {
+        Path work = Files.createTempDirectory("tm-evict-").toRealPath();
+        try {
+            Path data = Files.createDirectory(work.resolve("app"));
+            Path cacheDir = Files.createDirectory(data.resolve("cache"));
+            Path exportDir = Files.createDirectory(work.resolve("exports"));
+            Path sourceA = Files.writeString(work.resolve("track-a.wav"), "track a");
+            Path sourceB = Files.writeString(work.resolve("track-b.wav"), "track b");
+            Path sourceC = Files.writeString(work.resolve("track-c.wav"), "track c");
+            var idA = StemCache.Identity.read(sourceA, path -> StemCache.Identity.readLegacy(path).digest());
+            var idB = StemCache.Identity.read(sourceB, path -> StemCache.Identity.readLegacy(path).digest());
+            var idC = StemCache.Identity.read(sourceC, path -> StemCache.Identity.readLegacy(path).digest());
+
+            int frames = 4096;
+            var samples = ByteBuffer.allocate(frames * StemCache.BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < frames * StemCache.FLOATS_PER_FRAME; i++) {
+                samples.putFloat((i % 2 == 0) ? 0.125f : -0.125f);
+            }
+            Path raw = Files.write(work.resolve("stems.f32"), samples.array());
+
+            StemCache.Entry entryA;
+            StemCache.Entry entryB;
+            StemCache.Entry entryC;
+            try (var seed = new StemCache(cacheDir, data.resolve("codec"), WindowsRecycle::recycle)) {
+                entryA = seed.publish(idA, "Track A", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
+                entryB = seed.publish(idB, "Track B", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
+                entryC = seed.publish(idC, "Track C", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
+                Files.setLastModifiedTime(entryA.path(), java.nio.file.attribute.FileTime.fromMillis(1_000));
+                Files.setLastModifiedTime(entryB.path(), java.nio.file.attribute.FileTime.fromMillis(2_000));
+                Files.setLastModifiedTime(entryC.path(), java.nio.file.attribute.FileTime.fromMillis(3_000));
+            }
+            long singleSize = Files.size(entryC.path());
+            var limit = new AtomicLong(Long.MAX_VALUE);
+            var trackA = new TrackMixSession.Track(sourceA, "Track A", "a");
+            var trackB = new TrackMixSession.Track(sourceB, "Track B", "b");
+            var trackC = new TrackMixSession.Track(sourceC, "Track C", "c");
+            var selected = new AtomicReference<>(trackC);
+            var vocals = MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS);
+
+            try (var session = new TrackMixSession(data, selected::get, () -> null,
+                    path -> StemCache.Identity.readLegacy(path).digest(), limit::get)) {
+                session.start();
+                awaitTrack(session, trackC);
+                awaitStorage(session, 3);
+
+                // 1. Two queued exports (A and B) while C is actively playing; limit only fits 1 track.
+                var reqA = new TrackMixSession.ExportRequest(trackA, idA, entryA, vocals, exportDir, "a.flac");
+                var reqB = new TrackMixSession.ExportRequest(trackB, idB, entryB, vocals, exportDir, "b.flac");
+                var doneA = new CompletableFuture<TrackMixJobs.Result>();
+                var doneB = new CompletableFuture<TrackMixJobs.Result>();
+                limit.set(singleSize);
+                require(session.exportMix(reqA, exportDir.resolve("a.flac"), doneA::complete), "export A not queued");
+                require(session.exportMix(reqB, exportDir.resolve("b.flac"), doneB::complete), "export B not queued");
+
+                var resA = doneA.get(10, TimeUnit.SECONDS);
+                require(resA.success(), "export A failed: " + resA.message());
+                // After A finishes: A is evicted, while B (still pinned) and C (currently playing) remain intact.
+                require(!Files.exists(entryA.path()), "completed export did not restore cache limit by evicting A");
+                require(Files.isRegularFile(entryC.path()), "eviction after export A deleted currently playing track C");
+
+                var resB = doneB.get(10, TimeUnit.SECONDS);
+                require(resB.success(), "export B failed: " + resB.message());
+                // After B finishes: B is evicted and C (currently playing) remains within limit.
+                require(!Files.exists(entryB.path()) && Files.isRegularFile(entryC.path()),
+                        "completed export B did not restore cache limit while keeping active track C");
+                awaitStorage(session, 1);
+
+                // 2. Cancelling a queued export must also unpin and restore the cache limit.
+                limit.set(Long.MAX_VALUE);
+                try (var seed = new StemCache(cacheDir, data.resolve("codec"), WindowsRecycle::recycle)) {
+                    entryA = seed.publish(idA, "Track A", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
+                    Files.setLastModifiedTime(entryA.path(), java.nio.file.attribute.FileTime.fromMillis(1_000));
+                }
+                reqA = new TrackMixSession.ExportRequest(trackA, idA, entryA, vocals, exportDir, "a-cancelled.flac");
+                var reqC = new TrackMixSession.ExportRequest(trackC, idC, entryC, vocals, exportDir, "c.flac");
+                var doneC = new CompletableFuture<TrackMixJobs.Result>();
+                require(session.exportMix(reqC, exportDir.resolve("c.flac"), doneC::complete), "blocker export C not queued");
+                require(session.exportMix(reqA, exportDir.resolve("a-cancelled.flac"), ignored -> {}), "export A2 not queued");
+                limit.set(singleSize);
+                var items = session.status().queue().items();
+                var queuedA = items.stream().filter(item -> "Track A".equals(item.title())).findFirst().orElseThrow();
+                session.cancel(queuedA.id());
+                require(doneC.get(10, TimeUnit.SECONDS).success(), "blocker export C failed");
+                awaitStorage(session, 1);
+                require(!Files.exists(exportDir.resolve("a-cancelled.flac")), "cancelled export A still wrote output");
+                require(!Files.exists(entryA.path()) && Files.isRegularFile(entryC.path()),
+                        "cancelling export A did not restore cache limit while preserving active track C");
+            }
+        } finally {
+            try (var stream = Files.walk(work)) {
+                stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException ignored) {
+                    }
+                });
+            }
         }
     }
 

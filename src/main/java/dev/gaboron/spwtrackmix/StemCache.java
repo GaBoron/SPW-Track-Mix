@@ -22,6 +22,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Supplier;
 
 final class StemCache implements AutoCloseable {
     static final int FLOATS_PER_FRAME = MixSettings.STEMS * 2;
@@ -289,7 +290,7 @@ final class StemCache implements AutoCloseable {
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && !replaced.contains(target)) {
                 throw new IOException("缓存文件名已被占用");
             }
-            evictExcept(limit - bytes, replaced);
+            evictEntries(limit - bytes, replaced, null);
             for (Path file : replaced) recycle(file);
             Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE);
         }
@@ -405,11 +406,20 @@ final class StemCache implements AutoCloseable {
         }
     }
 
-    synchronized void unpinDigest(String digest) {
+    synchronized boolean unpinDigest(String digest) {
         if (digest == null || digest.isEmpty()) {
-            return;
+            return false;
         }
-        pinnedDigests.computeIfPresent(digest, (ignored, count) -> count <= 1 ? null : count - 1);
+        Integer count = pinnedDigests.get(digest);
+        if (count == null) {
+            return false;
+        }
+        if (count <= 1) {
+            pinnedDigests.remove(digest);
+            return true;
+        }
+        pinnedDigests.put(digest, count - 1);
+        return false;
     }
 
     private boolean isPinned(Path file) {
@@ -421,12 +431,16 @@ final class StemCache implements AutoCloseable {
     }
 
     synchronized void evict(long limit, Path keep) throws IOException {
-        evictExcept(limit, keep == null ? Set.of() : Set.of(keep));
+        evict(limit, () -> keep);
     }
 
-    private void evictExcept(long limit, Set<Path> keep) throws IOException {
+    synchronized void evict(long limit, Supplier<Path> keep) throws IOException {
+        evictEntries(limit, Set.of(), keep == null ? null : keep.get());
+    }
+
+    private void evictEntries(long limit, Set<Path> replaced, Path retained) throws IOException {
         List<Path> files = entries().stream()
-                .filter(path -> !keep.contains(path))
+                .filter(path -> !replaced.contains(path))
                 .sorted(Comparator.comparing(StemCache::lastUsed))
                 .toList();
         long total = 0;
@@ -437,7 +451,7 @@ final class StemCache implements AutoCloseable {
             if (total <= limit) {
                 break;
             }
-            if (isPinned(file)) {
+            if (file.equals(retained) || isPinned(file)) {
                 continue;
             }
             long size = Files.size(file);
