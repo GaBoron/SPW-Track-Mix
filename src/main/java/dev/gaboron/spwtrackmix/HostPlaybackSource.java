@@ -1,7 +1,7 @@
 package dev.gaboron.spwtrackmix;
 
-import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
-import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
+import io.github.gaboron.spwhooks.AudioHooks;
+import io.github.gaboron.spwhooks.SpwHooks;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.InvalidPathException;

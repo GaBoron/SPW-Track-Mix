@@ -2,8 +2,8 @@
 
 package dev.gaboron.spwtrackmix
 
-import dev.gaboron.spwtrackmix.spwhooks.SpwHooks
-import dev.gaboron.spwtrackmix.spwhooks.DesktopHooks
+import io.github.gaboron.spwhooks.SpwHooks
+import io.github.gaboron.spwhooks.DesktopHooks
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf

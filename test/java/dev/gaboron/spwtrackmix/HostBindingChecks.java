@@ -2,8 +2,8 @@ package dev.gaboron.spwtrackmix;
 
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
-import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
-import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
+import io.github.gaboron.spwhooks.AudioHooks;
+import io.github.gaboron.spwhooks.SpwHooks;
 import java.lang.invoke.MethodType;
 import java.nio.file.Path;
 import java.lang.management.ManagementFactory;

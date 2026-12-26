@@ -1,7 +1,7 @@
 package dev.gaboron.spwtrackmix;
 
-import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
-import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
+import io.github.gaboron.spwhooks.AudioHooks;
+import io.github.gaboron.spwhooks.SpwHooks;
 import com.xuncorp.spw.workshop.api.Channel;
 import com.xuncorp.spw.workshop.api.PluginContext;
 import com.xuncorp.spw.workshop.api.SpwPlugin;
@@ -12,11 +12,11 @@ import com.xuncorp.spw.workshop.api.hook.MethodHookParam;
 
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.util.List;
+import java.util.Arrays;
 
 public final class TrackMixPlugin extends SpwPlugin {
     private static final System.Logger LOG = System.getLogger(TrackMixPlugin.class.getName());
-    private static final String SUPPORTED_SPW_VERSION = "1.21.0";
+    private static final String SUPPORTED_SPW_VERSION = SpwHooks.HOST_VERSION;
     private static final StackWalker STACK = StackWalker.getInstance();
     private static volatile TrackMixHostUi mixerWindow;
 
@@ -82,7 +82,7 @@ public final class TrackMixPlugin extends SpwPlugin {
                 TrackMixPlugin::currentTrack, playbackSource());
         try {
             streamHook = WorkshopApi.hookRegistrar().hookMethod(factory.getDeclaringClass().getName(), factory.getName(),
-                    List.of("java.lang.String", "long", "long", "int"), new MethodHook() {
+                    Arrays.stream(factory.getParameterTypes()).map(Class::getName).toList(), new MethodHook() {
                         @Override
                         public void after(MethodHookParam call) {
                             if (!call.isOriginalSkipped() && call.getThrowable() == null
