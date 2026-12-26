@@ -1,5 +1,7 @@
 package dev.gaboron.spwtrackmix;
 
+import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
+import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
 import com.xuncorp.spw.workshop.api.Channel;
 import com.xuncorp.spw.workshop.api.PluginContext;
 import com.xuncorp.spw.workshop.api.SpwPlugin;
@@ -15,10 +17,6 @@ import java.util.List;
 public final class TrackMixPlugin extends SpwPlugin {
     private static final System.Logger LOG = System.getLogger(TrackMixPlugin.class.getName());
     private static final String SUPPORTED_SPW_VERSION = "1.21.0";
-    private static final String BASS_BINDING = "com.moriafly.bass.BASS";
-    // The local file factory in the Steam host.
-    private static final String CREATE_FILE_STREAM = "\u037f";
-    private static final String HOST_FILE_DECODER = "com.xuncorp.pisces.bass.impl.\u052a";
     private static final StackWalker STACK = StackWalker.getInstance();
     private static volatile TrackMixHostUi mixerWindow;
 
@@ -71,10 +69,19 @@ public final class TrackMixPlugin extends SpwPlugin {
         if (location == null) {
             throw new IllegalStateException("找不到 Windows 本地应用数据目录");
         }
+        var hooks = new SpwHooks(WorkshopApi.class.getClassLoader());
+        final java.lang.reflect.Method factory;
+        final String decoder;
+        try {
+            factory = hooks.resolve(AudioHooks.FILE_STREAM);
+            decoder = hooks.resolve(AudioHooks.FILE_DECODER);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Cannot locate SPW file playback", error);
+        }
         var created = new TrackMixSession(Path.of(location, "SPW Track Mix").toAbsolutePath().normalize(),
                 TrackMixPlugin::currentTrack, playbackSource());
         try {
-            streamHook = WorkshopApi.hookRegistrar().hookMethod(BASS_BINDING, CREATE_FILE_STREAM,
+            streamHook = WorkshopApi.hookRegistrar().hookMethod(factory.getDeclaringClass().getName(), factory.getName(),
                     List.of("java.lang.String", "long", "long", "int"), new MethodHook() {
                         @Override
                         public void after(MethodHookParam call) {
@@ -82,7 +89,7 @@ public final class TrackMixPlugin extends SpwPlugin {
                                     && call.getResult() instanceof Integer channel && channel != 0) {
                                 Object[] args = call.getArgs();
                                 if (args[0] instanceof String path && (long) args[1] == 0 && (long) args[2] == 0
-                                        && STACK.walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(HOST_FILE_DECODER)))) {
+                                        && STACK.walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(decoder)))) {
                                     created.sourceOpened(channel, path);
                                 }
                             }

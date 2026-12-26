@@ -2,9 +2,11 @@
 
 package dev.gaboron.spwtrackmix
 
+import dev.gaboron.spwtrackmix.spwhooks.SpwHooks
+import dev.gaboron.spwtrackmix.spwhooks.DesktopHooks
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import com.moriafly.salt.ui.Text
 import com.moriafly.salt.ui.UnstableSaltUiApi
 import com.moriafly.salt.ui.popup.PopupMenuScope
@@ -12,11 +14,6 @@ import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.HookHandle
 import com.xuncorp.spw.workshop.api.hook.MethodHook
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
-import java.lang.classfile.ClassFile
-import java.lang.classfile.Opcode
-import java.lang.classfile.instruction.InvokeInstruction
-import java.lang.invoke.MethodType
-import java.lang.reflect.Method
 
 /** Exact UI bindings for the same Steam host build as the PCM hook. */
 internal class TrackMixHostUi(private val session: TrackMixSession) : AutoCloseable {
@@ -24,10 +21,11 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     val exportActions = MixExportActions(session)
     private val loader = WorkshopApi::class.java.classLoader
     private val handles = ArrayList<HookHandle>(2)
-    val navigation = resolve(loader, "com.xuncorp.voxzen.ui.navigation.AppNavigationKt", "AppNavigation",
-        "(Landroidx/compose/runtime/Composer;I)V")
-    val navigationCaller = resolveNavigationCaller(navigation)
-    private val menuBuilder = resolveMenuBuilder(loader)
+    private val hooks = SpwHooks(loader)
+    private val site = hooks.resolve(DesktopHooks.NAVIGATION)
+    val navigation = site.target()
+    val navigationCaller = site.caller()
+    private val menuBuilder = hooks.resolve(DesktopHooks.PLAYER_MENU)
     private var visible by mutableStateOf(false)
     @Volatile private var closed = false
 
@@ -80,44 +78,5 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
         }
         handles.clear()
         failure?.let { throw it }
-    }
-}
-
-private fun resolveNavigationCaller(navigation: Method): Class<*> {
-    val loader = navigation.declaringClass.classLoader
-    val owner = navigation.declaringClass.name.replace('.', '/')
-    val descriptor = MethodType.methodType(navigation.returnType, navigation.parameterTypes).toMethodDescriptorString()
-    val classFile = ClassFile.of()
-    // Steam 1.21.0 invokes AppNavigation from ComposableSingletons$NavigationContent_desktopKt.
-    val matches = listOf("androidx.compose.ui.\u090e").flatMap { caller ->
-        val resource = caller.replace('.', '/') + ".class"
-        val model = loader.getResourceAsStream(resource)?.use { classFile.parse(it.readAllBytes()) }
-            ?: return@flatMap emptyList()
-        model.methods()
-            .flatMap { it.code().orElse(null)?.elementList().orEmpty() }
-            .filterIsInstance<InvokeInstruction>()
-            .filter {
-                it.opcode() == Opcode.INVOKESTATIC && it.owner().asInternalName() == owner &&
-                    it.name().equalsString(navigation.name) && it.type().equalsString(descriptor)
-            }
-            .map { caller }
-    }
-    check(matches.size == 1) { "无法唯一定位 SPW 播放导航调用（找到 ${matches.size} 处）" }
-    return Class.forName(matches.single(), false, loader)
-}
-
-private fun resolveMenuBuilder(loader: ClassLoader): Method {
-    val descriptor = "(Lcom/xuncorp/voxzen/data/entity/Track;Lcom/xuncorp/pisces/PiscesMediaItem;" +
-        "Lcom/xuncorp/voxzen/ui/navigation/Navigator;Ljava/awt/datatransfer/Clipboard;" +
-        "Lcom/xuncorp/voxzen/service/PlaybackLyricsContent;Ljava/lang/String;" +
-        "Landroidx/compose/runtime/State;Lcom/moriafly/salt/ui/popup/PopupMenuScope;)Lkotlin/Unit;"
-    // Steam 1.21.0 PlayerMoreMenuFlyout playback menu builder.
-    return resolve(loader, "androidx.compose.ui.\u0169", "\u037f", descriptor)
-}
-
-private fun resolve(loader: ClassLoader, owner: String, name: String, descriptor: String): Method {
-    val type = MethodType.fromMethodDescriptorString(descriptor, loader)
-    return Class.forName(owner, false, loader).getDeclaredMethod(name, *type.parameterArray()).also {
-        check(it.returnType == type.returnType() && it.trySetAccessible()) { "SPW 界面接口签名已改变" }
     }
 }

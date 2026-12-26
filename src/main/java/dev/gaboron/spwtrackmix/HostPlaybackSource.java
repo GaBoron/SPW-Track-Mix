@@ -1,5 +1,7 @@
 package dev.gaboron.spwtrackmix;
 
+import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
+import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.InvalidPathException;
@@ -17,25 +19,16 @@ final class HostPlaybackSource {
     private final Method path;
 
     HostPlaybackSource(ClassLoader loader) throws ReflectiveOperationException {
-        var controller = Class.forName("com.xuncorp.voxzen.service.PlaybackController", false, loader);
-        service = accessible(controller, "service");
-        player = service.getType().getMethod("getPlayer");
-        var bassPlayer = Class.forName("com.xuncorp.pisces.\u0529", false, loader).asSubclass(player.getReturnType());
-        activeSource = accessible(bassPlayer, "\u052f");
-        var source = activeSource.getType();
-        // The active playback channel may include buffering or other host processing.
-        // Attach to the decoder handle used by the file-open hook.
-        decodedSource = accessible(source, "\u052e");
-        handle = decodedSource.getType().getMethod("\u037f");
-        if (handle.getReturnType() != int.class) {
-            throw new NoSuchMethodException("The playback source no longer exposes a BASS handle");
-        }
-        sourceTrack = source.getMethod("\u058f");
-        mediaItem = sourceTrack.getReturnType().getMethod("\u037f");
-        path = mediaItem.getReturnType().getMethod("\u052c");
-        if (path.getReturnType() != String.class) {
-            throw new NoSuchMethodException("The playback source no longer exposes a local path");
-        }
+        var hooks = new SpwHooks(loader);
+        service = hooks.resolve(SpwHooks.SERVICE_FIELD);
+        var source = hooks.resolve(AudioHooks.SOURCE);
+        player = source.player();
+        activeSource = source.active();
+        decodedSource = source.decoded();
+        handle = source.handle();
+        sourceTrack = source.track();
+        mediaItem = source.media();
+        path = hooks.resolve(SpwHooks.MEDIA_PATH);
     }
 
     TrackMixSession.Source current() throws ReflectiveOperationException {
@@ -63,13 +56,5 @@ final class HostPlaybackSource {
             // This source is an external URL or is not backed by a local file.
         }
         return null;
-    }
-
-    private static Field accessible(Class<?> owner, String name) throws ReflectiveOperationException {
-        Field field = owner.getDeclaredField(name);
-        if (!field.trySetAccessible()) {
-            throw new IllegalAccessException("Cannot read the current SPW playback source");
-        }
-        return field;
     }
 }

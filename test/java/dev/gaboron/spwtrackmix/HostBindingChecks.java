@@ -2,6 +2,8 @@ package dev.gaboron.spwtrackmix;
 
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.instruction.InvokeInstruction;
+import dev.gaboron.spwtrackmix.spwhooks.AudioHooks;
+import dev.gaboron.spwtrackmix.spwhooks.SpwHooks;
 import java.lang.invoke.MethodType;
 import java.nio.file.Path;
 import java.lang.management.ManagementFactory;
@@ -13,16 +15,15 @@ import java.util.zip.ZipFile;
 final class HostBindingChecks {
     public static void main(String[] args) throws Exception {
         var loader = HostBindingChecks.class.getClassLoader();
-        var signature = MethodType.fromMethodDescriptorString("(Ljava/lang/String;JJI)I", loader);
-        var factory = Class.forName("com.moriafly.bass.BASS", false, loader)
-                .getDeclaredMethod("\u037f", signature.parameterArray());
+        var hooks = new SpwHooks(loader);
+        var factory = hooks.resolve(AudioHooks.FILE_STREAM);
         PcmChecks.require(factory.getReturnType() == int.class, "BASS source factory changed");
         new HostPlaybackSource(loader);
 
         try (var archive = new ZipFile(args[0]);
              var session = new TrackMixSession(Path.of(args[0]).getParent().resolve("unused-track-mix-check"), () -> null);
              var ui = new TrackMixHostUi(session)) {
-            var decoder = archive.getEntry("com/xuncorp/pisces/bass/impl/\u052a.class");
+            var decoder = archive.getEntry(hooks.resolve(AudioHooks.FILE_DECODER).replace('.', '/') + ".class");
             PcmChecks.require(decoder != null, "native file decoder missing");
             try (var stream = archive.getInputStream(decoder)) {
                 var model = ClassFile.of().parse(stream.readAllBytes());
@@ -31,7 +32,7 @@ final class HostBindingChecks {
                         .anyMatch(element -> element instanceof InvokeInstruction invoke
                                 && invoke.owner().asInternalName().equals(factory.getDeclaringClass().getName().replace('.', '/'))
                                 && invoke.name().equalsString(factory.getName())
-                                && invoke.type().equalsString(signature.toMethodDescriptorString()));
+                                && invoke.type().equalsString("(Ljava/lang/String;JJI)I"));
                 PcmChecks.require(usesFactory, "native decoder no longer calls the PCM hook");
             }
             var navigation = ui.getNavigation();
