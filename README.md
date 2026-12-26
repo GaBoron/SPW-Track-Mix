@@ -2,7 +2,7 @@
 
 SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台将本地歌曲分离为人声、鼓组、贝斯、吉他、钢琴和其他乐器。播放时可以直接用本地缓存混音，独立调节每条音轨的音量、静音或独奏。
 
-[![最新版本](docs/badges/release.svg)](https://github.com/GaBoron/SPW-Track-Mix/releases/latest) [![安装指南](docs/badges/install.svg)](#安装) [![多轨混音](docs/badges/mix.svg)](#分离与混音) [![构建指南](docs/badges/build.svg)](#源码构建) [![问题反馈](docs/badges/issues.svg)](https://github.com/GaBoron/SPW-Track-Mix/issues)
+[![v0.2.3](docs/badges/release.svg)](https://github.com/GaBoron/SPW-Track-Mix/releases/tag/v0.2.3) [![源码 SPW 1.21.0](docs/badges/spw-121.svg)](#安装) ![Python 3.13](docs/badges/python.svg) [![六轨混音](docs/badges/mix.svg)](#分离与混音) [![AMLL 联动](docs/badges/amll.svg)](#amll-联动) [![构建指南](docs/badges/build.svg)](#源码构建) [![问题反馈](docs/badges/issues.svg)](https://github.com/GaBoron/SPW-Track-Mix/issues)
 
 ## 安装
 
