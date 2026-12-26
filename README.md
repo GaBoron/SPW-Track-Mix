@@ -60,6 +60,8 @@ SPW Track Mix 是 Salt Player for Windows 的六轨调音台。插件在后台�
 
 ## 依赖与模型
 
+- [SPW Hook Helper](https://github.com/GaBoron/SPW-Hook-Helper) 用于适配 SPW 宿主内部接口，Copyright © 2026 GaBoron，采用 [GPL-3.0-only](https://github.com/GaBoron/SPW-Hook-Helper/blob/main/LICENSE)。插件内嵌该库，无需单独安装。完整许可与署名见包内 `classes/io/github/gaboron/spwhooks/` 下的 `LICENSE` 和 `NOTICE`。
+
 - 插件使用宿主提供的 SPW Workshop API、SaltUI 和 BASS。SPW Workshop API 和 SaltUI 采用 Apache-2.0。[SPW Workshop API](https://github.com/Moriafly/spw-workshop-api) · [SaltUI](https://github.com/Moriafly/SaltUI) · [随包附带的许可文本](licenses/Apache-2.0.txt)
 - 插件包带有 JEMA 1.0.0 编解码器和所需 .NET 运行时，安装插件时即可离线使用音轨缓存。[JEMA](https://github.com/GaBoron/JEMA) · [JEMA 许可](licenses/JEMA-MIT.txt) · [JEMA 依赖声明](https://github.com/GaBoron/JEMA/blob/v1.0.0/THIRD-PARTY-NOTICES.md)
 - 首次分离会安装 Audio Separator、PyTorch 及其运行依赖。[Audio Separator 许可证](https://github.com/nomadkaraoke/python-audio-separator/blob/v0.48.0/LICENSE) · [PyTorch 许可证](https://github.com/pytorch/pytorch/blob/v2.10.0/LICENSE)
