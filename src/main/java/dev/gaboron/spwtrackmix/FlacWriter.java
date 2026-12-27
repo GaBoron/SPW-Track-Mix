@@ -6,6 +6,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.CopyOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -36,6 +37,7 @@ final class FlacWriter implements AutoCloseable {
     private final Path destination;
     private final Path pending;
     private final FileChannel channel;
+    private final Io io;
     private final int sampleRate;
     private final long totalFrames;
     private final int streamBlockSize;
@@ -60,6 +62,10 @@ final class FlacWriter implements AutoCloseable {
     }
 
     FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata) throws IOException {
+        this(destination, sampleRate, totalFrames, metadata, Io.DEFAULT);
+    }
+
+    FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata, Io io) throws IOException {
         if (sampleRate < 8000 || sampleRate > 384000) {
             throw new IllegalArgumentException("不支持的 FLAC 采样率: " + sampleRate);
         }
@@ -67,11 +73,6 @@ final class FlacWriter implements AutoCloseable {
             throw new IllegalArgumentException("无效的 FLAC 帧数: " + totalFrames);
         }
         this.destination = destination.toAbsolutePath().normalize();
-        Path parent = this.destination.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
-        this.pending = Files.createTempFile(parent, ".trackmix-export-", ".pending");
         this.sampleRate = sampleRate;
         this.totalFrames = totalFrames;
         this.streamBlockSize = (int) Math.min(BLOCK_SIZE, totalFrames);
@@ -81,12 +82,27 @@ final class FlacWriter implements AutoCloseable {
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
+        this.io = io;
+        Path parent = this.destination.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        this.pending = Files.createTempFile(parent, ".trackmix-export-", ".pending");
+        FileChannel opened = null;
         try {
-            this.channel = FileChannel.open(pending, StandardOpenOption.READ, StandardOpenOption.WRITE,
-                    StandardOpenOption.TRUNCATE_EXISTING);
+            opened = io.open(pending);
+            this.channel = opened;
             writeStreamHeader(metadata == null ? AudioMetadata.EMPTY : metadata);
-        } catch (IOException | RuntimeException error) {
-            cleanupPending();
+        } catch (Throwable error) {
+            try {
+                if (opened != null && opened.isOpen()) {
+                    opened.close();
+                }
+            } catch (IOException closeError) {
+                error.addSuppressed(closeError);
+            } finally {
+                cleanupPending();
+            }
             throw error;
         }
     }
@@ -112,7 +128,12 @@ final class FlacWriter implements AutoCloseable {
             buffered += copy;
             offset += copy;
             if (buffered == BLOCK_SIZE) {
-                flushBlock();
+                try {
+                    flushBlock();
+                } catch (Throwable error) {
+                    abort(error);
+                    throw error;
+                }
             }
         }
     }
@@ -121,28 +142,36 @@ final class FlacWriter implements AutoCloseable {
         if (finished) {
             return;
         }
-        if (buffered > 0) {
-            flushBlock();
+        if (closed) {
+            throw new IllegalStateException("FLAC writer is closed");
         }
-        if (writtenFrames != totalFrames) {
-            throw new IOException("导出音频帧数不完整");
-        }
-        int minSize = minFrameSize == Integer.MAX_VALUE ? 0 : minFrameSize;
-        ByteBuffer patch = ByteBuffer.allocate(6);
-        putInt24(patch, minSize);
-        putInt24(patch, maxFrameSize);
-        patch.flip();
-        writeAt(patch, MIN_FRAME_SIZE_OFFSET);
-        writeAt(ByteBuffer.wrap(md5.digest()), MD5_OFFSET);
-        channel.force(false);
-        channel.close();
         try {
-            Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException fallback) {
-            Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
+            if (buffered > 0) {
+                flushBlock();
+            }
+            if (writtenFrames != totalFrames) {
+                throw new IOException("导出音频帧数不完整");
+            }
+            int minSize = minFrameSize == Integer.MAX_VALUE ? 0 : minFrameSize;
+            ByteBuffer patch = ByteBuffer.allocate(6);
+            putInt24(patch, minSize);
+            putInt24(patch, maxFrameSize);
+            patch.flip();
+            writeAt(patch, MIN_FRAME_SIZE_OFFSET);
+            writeAt(ByteBuffer.wrap(md5.digest()), MD5_OFFSET);
+            channel.force(false);
+            channel.close();
+            try {
+                io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
+            }
+            finished = true;
+            closed = true;
+        } catch (Throwable error) {
+            abort(error);
+            throw error;
         }
-        finished = true;
-        closed = true;
     }
 
     @Override
@@ -164,12 +193,49 @@ final class FlacWriter implements AutoCloseable {
         }
     }
 
+    private void abort(Throwable error) {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        try {
+            if (channel != null && channel.isOpen()) {
+                channel.close();
+            }
+        } catch (IOException closeError) {
+            error.addSuppressed(closeError);
+        } finally {
+            if (!finished) {
+                cleanupPending();
+            }
+        }
+    }
+
     private void cleanupPending() {
         try {
             Files.deleteIfExists(pending);
         } catch (IOException ignored) {
             // Best-effort cleanup of our temporary export file.
         }
+    }
+
+    interface Io {
+        Io DEFAULT = new Io() {
+            @Override
+            public FileChannel open(Path pending) throws IOException {
+                return FileChannel.open(pending, StandardOpenOption.READ, StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING);
+            }
+
+            @Override
+            public void move(Path source, Path target, CopyOption... options) throws IOException {
+                Files.move(source, target, options);
+            }
+        };
+
+        FileChannel open(Path pending) throws IOException;
+
+        void move(Path source, Path target, CopyOption... options) throws IOException;
     }
 
     private void writeStreamHeader(AudioMetadata metadata) throws IOException {

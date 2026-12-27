@@ -75,6 +75,7 @@ final class PcmChecks {
         mixerControlChecks();
         offlineMixerChecks();
         flacChecks();
+        FlacWriterFaultChecks.run();
         metadataChecks();
         loudnessChecks();
         spectrumChecks();
