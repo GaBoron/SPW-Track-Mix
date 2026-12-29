@@ -27,6 +27,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     val navigationCaller = site.caller()
     private val menuBuilder = hooks.resolve(DesktopHooks.PLAYER_MENU)
     private var visible by mutableStateOf(false)
+    private var editing by mutableStateOf<TrackMixSession.Status?>(null)
     @Volatile private var closed = false
 
     fun install() {
@@ -38,6 +39,9 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
             ) {
                 if (visible && !closed) {
                     TrackMixerDialog(session, cacheDirectories, exportActions) { visible = false }
+                }
+                if (!closed) editing?.let { snapshot ->
+                    PresetDialog(session.presets, snapshot) { editing = null }
                 }
             }
             handles += installNativeMenu()
@@ -59,6 +63,10 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
                 }
             })
 
+    fun editPresets(snapshot: TrackMixSession.Status) {
+        if (!closed && editing == null) editing = snapshot
+    }
+
     fun open() {
         if (!closed) visible = true
     }
@@ -67,6 +75,7 @@ internal class TrackMixHostUi(private val session: TrackMixSession) : AutoClosea
     override fun close() {
         closed = true
         visible = false
+        editing = null
         exportActions.close()
         cacheDirectories.close()
         var failure: Throwable? = null

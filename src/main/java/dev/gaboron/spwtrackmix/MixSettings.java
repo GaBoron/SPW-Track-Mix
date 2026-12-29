@@ -85,7 +85,7 @@ final class MixSettings {
         return value == preset ? this : new MixSettings(value, volumes, muted, solos);
     }
 
-    private MixSettings editPreset() {
+    MixSettings editPreset() {
         // Start edits from the controls visible in the selected preset.
         // The explicit Custom button can still recall the last custom mix.
         return preset == Preset.CUSTOM ? this : new MixSettings(Preset.CUSTOM, DEFAULT_LEVELS, muteMask(), soloMask());

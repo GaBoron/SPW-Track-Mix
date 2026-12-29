@@ -164,6 +164,18 @@ private fun MixerBody(session: TrackMixSession, state: TrackMixSession.Status, m
         Button(onClick = { session.setMix { MixSettings.DEFAULT }; update() }, text = "重置",
             enabled = ready, appearance = ButtonAppearance.Plain, size = ControlSize.Small)
     }
+    if (ready && current != null) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Button(onClick = { TrackMixPlugin.editPresets(state) }, text = "保存预设",
+                appearance = ButtonAppearance.Subtle, size = ControlSize.Small)
+            state.presets().forEach { item ->
+                Toggle(item.name(), true, item.mix() === mix) {
+                    session.applyPreset(current.track(), item.id())
+                    update()
+                }
+            }
+        }
+    }
 
     RoundedColumn {
         trackNames.forEachIndexed { index, name ->

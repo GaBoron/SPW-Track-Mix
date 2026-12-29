@@ -29,6 +29,11 @@ public final class TrackMixPlugin extends SpwPlugin {
         super(context);
     }
 
+    static void editPresets(TrackMixSession.Status snapshot) {
+        var active = mixerWindow;
+        if (active != null) active.editPresets(snapshot);
+    }
+
     public static void openMixer() {
         var active = mixerWindow;
         if (active != null) {

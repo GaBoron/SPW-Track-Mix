@@ -33,7 +33,7 @@ final class TrackMixSession implements AutoCloseable {
         Source current() throws ReflectiveOperationException;
     }
 
-    record Status(Selection selection, MixSettings mix, boolean ready, TrackMixJobs.Snapshot queue,
+    record Status(Selection selection, MixSettings mix, List<MixPresets.Item> presets, boolean ready, TrackMixJobs.Snapshot queue,
                   String notice, long cacheBytes, boolean modelReady, long modelBytes) {
         boolean canSeparate() {
             return !queue.currentQueued() && selection != null && selection.identity != null
@@ -64,6 +64,7 @@ final class TrackMixSession implements AutoCloseable {
 
     private final Path data;
     private final Path config;
+    final MixPresets presets;
     private final Path defaultCacheDirectory;
     private final Supplier<Track> currentTrack;
     private final PlaybackSource playbackSource;
@@ -119,6 +120,7 @@ final class TrackMixSession implements AutoCloseable {
         this.fingerprint = fingerprint == null ? path -> bass().fingerprint(path) : fingerprint;
         this.cacheLimitBytes = cacheLimitBytes == null ? () -> options.cacheBytes() : cacheLimitBytes;
         config = data.resolve("settings.properties");
+        presets = new MixPresets(data.resolve("presets.properties"));
         defaultCacheDirectory = data.resolve("cache").toAbsolutePath().normalize();
         options = saved = TrackMixOptions.read(config);
         cache = new StemCache(options.cacheDirectory(defaultCacheDirectory),
@@ -183,7 +185,7 @@ final class TrackMixSession implements AutoCloseable {
         var active = effects;
         var queue = jobs.snapshot(selected == null || selected.identity == null ? null : selected.identity.digest());
         var storage = catalog;
-        return new Status(selected, current.mix, selected != null && active != null
+        return new Status(selected, current.mix, presets.items(), selected != null && active != null
                 && active.ready(selected.track.path, selected.entry), queue, notice,
                 storage == null ? 0 : storage.bytes, modelReady, modelBytes);
     }
@@ -263,6 +265,17 @@ final class TrackMixSession implements AutoCloseable {
                 playback = new Playback(current, change.apply(playback.mix));
             }
         }
+    }
+
+    void applyPreset(Track expected, int id) {
+        if (expected == null) return;
+        setMix(expected, current -> {
+            if (playback.entry() == null) return current;
+            for (var item : presets.items()) {
+                if (item.id() == id) return item.mix();
+            }
+            return current;
+        });
     }
 
     private MixSettings mixFor(StemCache.Entry entry) {

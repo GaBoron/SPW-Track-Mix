@@ -1231,12 +1231,25 @@ final class PcmChecks {
                 requireDefault(awaitTrack(session, first).mix(), "fresh startup with an old preset");
                 session.setMix(ignored -> mix);
                 require(session.status().mix() == mix, "mixer settings were not applied to the current track");
+                var practice = mix.withVolume(1, 78).withMuted(1).withSolo(5);
+                session.presets.save(" 去鼓练习 ", practice);
+                require(session.status().mix() == mix, "saving a snapshot changed playback");
 
                 var retitled = new TrackMixSession.Track(firstPath, "Retitled", "a");
                 selected.set(retitled);
                 require(awaitTrack(session, retitled).mix() == mix, "metadata refresh reset the same track");
                 selected.set(second);
-                requireDefault(awaitTrack(session, second).mix(), "switch to the second track");
+                var secondStatus = awaitTrack(session, second);
+                requireDefault(secondStatus.mix(), "switch to the second track");
+                var preset = secondStatus.presets().getFirst();
+                session.applyPreset(second, preset.id());
+                requireDefault(session.status().mix(), "preset queued before separation");
+                var entry = new StemCache.Entry(cached, 44100, FRAMES, new float[6], null, true);
+                session.cachePublished(secondStatus.selection().identity(), entry);
+                session.applyPreset(first, preset.id());
+                requireDefault(session.status().mix(), "stale preset action after switching tracks");
+                session.applyPreset(second, preset.id());
+                require(session.status().mix() == practice, "preset not applied to another separated track");
                 session.setMix(ignored -> mix);
                 selected.set(first);
                 requireDefault(awaitTrack(session, first).mix(), "return to the first track");
@@ -1260,6 +1273,22 @@ final class PcmChecks {
             try (var restarted = new TrackMixSession(directory, selected::get)) {
                 require(restarted.options().equals(preferences), "cache or inference preferences were lost");
                 requireDefault(restarted.status().mix(), "restart after editing the mixer");
+                var presets = restarted.presets;
+                var restored = presets.items().getFirst();
+                var levels = restored.mix();
+                require(restored.name().equals("去鼓练习") && levels.muteMask() == 2 && levels.soloMask() == 42
+                                && levels.configuredVolume(1) == 78 && levels.effectiveVolume(1) == 0
+                                && levels.withMuted(1).effectiveVolume(1) == 78 && levels.effectiveVolume(3) == 65,
+                        "named preset lost hidden fader levels or multi-solo state");
+                presets.save(restored.name(), levels.withPreset(MixSettings.Preset.INSTRUMENTAL));
+                var replacement = presets.items().getFirst();
+                require(presets.items().size() == 1 && replacement.id() != restored.id()
+                                && replacement.mix().muteMask() == 1 && replacement.mix().soloMask() == 0
+                                && replacement.mix().configuredVolume(3) == 100,
+                        "overwriting with accompaniment kept hidden custom settings");
+                presets.remove(replacement);
+                require(new MixPresets(directory.resolve("presets.properties")).items().isEmpty(),
+                        "deleted preset reappeared on restart");
             }
         } finally {
             WindowsRecycle.recycle(directory);

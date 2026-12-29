@@ -74,7 +74,7 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
             settings(controls, draft, status, view.openedAfter);
         }
         if (draft == null && track != null && status.ready()) {
-            faders(controls, status.mix());
+            faders(controls, status);
         }
         return controls;
     }
@@ -120,7 +120,8 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         }
     }
 
-    private static void faders(List<Map<String, Object>> controls, MixSettings mix) {
+    private static void faders(List<Map<String, Object>> controls, TrackMixSession.Status status) {
+        var mix = status.mix();
         var presets = new ArrayList<Map<String, Object>>();
         for (int index = 0; index < PRESETS.size(); index++) {
             presets.add(chip("preset." + index, PRESETS.get(index), mix.preset.ordinal() == index, true));
@@ -128,6 +129,12 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
         presets.add(chip("reset", "重置", false, true));
         controls.add(node("divider", "presets-divider"));
         controls.add(group("wrap", "presets", 10, 4, presets));
+        var named = new ArrayList<Map<String, Object>>();
+        named.add(chip("saveMix", "保存预设", false, true));
+        for (var item : status.presets()) {
+            named.add(chip("mix." + item.id(), item.name(), item.mix() == mix, true));
+        }
+        controls.add(group("wrap", "named-presets", 10, 4, named));
         controls.add(node("divider", "faders-divider"));
         var lanes = new ArrayList<Map<String, Object>>();
         for (int lane = 0; lane < TRACKS.size(); lane++) {
@@ -319,6 +326,10 @@ final class TrackMixPanel implements AmllPlayerRegistration.Panel {
             session.separate(track.track(), false);
         } else if (action.equals("quick") && status.canQuickSeparate()) {
             session.separate(track.track(), true);
+        } else if (status.ready() && action.equals("saveMix")) {
+            TrackMixPlugin.editPresets(status);
+        } else if (status.ready() && action.startsWith("mix.")) {
+            session.applyPreset(track.track(), suffix(action));
         } else if (status.ready()) {
             editFaders(track.track(), action, value);
         }
