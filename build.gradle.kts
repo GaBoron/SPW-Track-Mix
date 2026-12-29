@@ -120,6 +120,15 @@ val pcmCheck = tasks.register<JavaExec>("pcmCheck") {
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
 
+tasks.register<JavaExec>("recycleCheck") {
+    group = "verification"
+    description = "Check the real Windows Recycle Bin in an interactive desktop environment."
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass = "dev.gaboron.spwtrackmix.WindowsRecycleChecks"
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
 val bassCheck = tasks.register<JavaExec>("bassCheck") {
     group = "verification"
     dependsOn(tasks.testClasses)

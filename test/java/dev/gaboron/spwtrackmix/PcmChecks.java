@@ -254,7 +254,7 @@ final class PcmChecks {
 
     private static void metadataChecks() throws Exception {
         Path temp = Files.createTempDirectory("spw-track-mix-meta-check-").toAbsolutePath().normalize();
-        try (var cache = new StemCache(temp.resolve("cache"), WindowsRecycle::recycle)) {
+        try (var cache = new StemCache(temp.resolve("cache"), fixtureRecycler(temp))) {
             byte[] jpegMagic = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'};
             byte[] pngMagic = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00};
             byte[] pictureBlock = AudioMetadata.buildPictureBlock(3, "image/jpeg", "Cover", jpegMagic, 0, jpegMagic.length);
@@ -889,6 +889,45 @@ final class PcmChecks {
         }
     }
 
+    // Retire cache files by moving them out of the cache, preserving their contents for the fixture.
+    private static StemCache.Recycler fixtureRecycler(Path workspace) {
+        Path root = workspace.toAbsolutePath().normalize();
+        Path retired = root.resolve("fixture-retired");
+        return path -> {
+            Path source = path.toAbsolutePath().normalize();
+            if (!source.startsWith(root) || source.equals(root) || source.startsWith(retired)) {
+                throw new IOException("Unexpected fixture recycle path: " + source);
+            }
+            Files.createDirectories(retired);
+            Files.move(source, Files.createTempDirectory(retired, "entry-").resolve(source.getFileName()));
+        };
+    }
+
+    // These are disposable directories created by the checks, not application caches.
+    private static void deleteFixtureTree(Path root) {
+        try {
+            for (int attempt = 0; attempt < 5; attempt++) {
+                if (!Files.exists(root)) return;
+                List<Path> entries;
+                try (var paths = Files.walk(root)) {
+                    entries = paths.sorted(java.util.Comparator.reverseOrder()).toList();
+                }
+                try {
+                    for (Path path : entries) Files.deleteIfExists(path);
+                    return;
+                } catch (IOException failure) {
+                    // Windows can briefly retain the extracted codec executable after exit.
+                    if (attempt == 4) throw failure;
+                    Thread.sleep(200);
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (IOException failure) {
+            System.err.println("Could not clean disposable test fixture " + root + ": " + failure);
+        }
+    }
+
     private static void cacheChecks() throws IOException {
         Path directory = Files.createTempDirectory("spw-track-mix-cache-check-").toAbsolutePath().normalize();
         Path cacheDir = directory.resolve("cache");
@@ -929,7 +968,7 @@ final class PcmChecks {
             var named = cache.catalog(identity.digest(), "测试歌曲").getFirst();
             require(named.bytes() == Files.size(rough.path()) + Files.size(entry.path())
                     && named.quick() && named.standard(), "the catalog did not combine both profiles and their sizes");
-            try (var reopened = new StemCache(cacheDir, WindowsRecycle::recycle)) {
+            try (var reopened = new StemCache(cacheDir, fixtureRecycler(directory))) {
                 require(reopened.catalog(null, "").getFirst().displayName().equals("测试歌曲"),
                         "the song name did not survive reopening the cache");
                 require(reopened.lookup(identity).rate() == 48000, "JEMA cache was unreadable after reopening");
@@ -1033,7 +1072,7 @@ final class PcmChecks {
             require(!identity.current(), "source rewrite not recognized");
             require(!identity.digest().equals(StemCache.Identity.readLegacy(source).digest()), "source checksum did not change");
         } finally {
-            WindowsRecycle.recycle(directory);
+            deleteFixtureTree(directory);
         }
     }
 
@@ -1060,7 +1099,7 @@ final class PcmChecks {
             StemCache.Entry entryA;
             StemCache.Entry entryB;
             StemCache.Entry entryC;
-            try (var seed = new StemCache(cacheDir, data.resolve("codec"), WindowsRecycle::recycle)) {
+            try (var seed = new StemCache(cacheDir, data.resolve("codec"), fixtureRecycler(work))) {
                 entryA = seed.publish(idA, "Track A", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
                 entryB = seed.publish(idB, "Track B", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
                 entryC = seed.publish(idC, "Track C", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
@@ -1077,7 +1116,7 @@ final class PcmChecks {
             var vocals = MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS);
 
             try (var session = new TrackMixSession(data, selected::get, () -> null,
-                    path -> StemCache.Identity.readLegacy(path).digest(), limit::get)) {
+                    path -> StemCache.Identity.readLegacy(path).digest(), limit::get, fixtureRecycler(work))) {
                 session.start();
                 awaitTrack(session, trackC);
                 awaitStorage(session, 3);
@@ -1106,7 +1145,7 @@ final class PcmChecks {
 
                 // 2. Cancelling a queued export must also unpin and restore the cache limit.
                 limit.set(Long.MAX_VALUE);
-                try (var seed = new StemCache(cacheDir, data.resolve("codec"), WindowsRecycle::recycle)) {
+                try (var seed = new StemCache(cacheDir, data.resolve("codec"), fixtureRecycler(work))) {
                     entryA = seed.publish(idA, "Track A", 48000, frames, raw, null, work, Long.MAX_VALUE, false);
                     Files.setLastModifiedTime(entryA.path(), java.nio.file.attribute.FileTime.fromMillis(1_000));
                 }
@@ -1151,7 +1190,7 @@ final class PcmChecks {
             Path pcm = Files.write(work.resolve("six.f32"), samples.array());
             String title = "夜曲:现场/混音";
             Path named;
-            try (var cache = new StemCache(defaultCache, WindowsRecycle::recycle)) {
+            try (var cache = new StemCache(defaultCache, fixtureRecycler(work))) {
                 var entry = cache.publish(identity, title, 44100, frames, pcm, null, work, Long.MAX_VALUE, false);
                 named = entry.path();
                 require(named.getFileName().toString().startsWith("夜曲 现场 混音 - 标准分离 [")
@@ -1172,7 +1211,7 @@ final class PcmChecks {
                         "copying across filesystems failed before commit");
             }
 
-            try (var session = new TrackMixSession(data, () -> null)) {
+            try (var session = new TrackMixSession(data, () -> null, () -> null, null, null, fixtureRecycler(work))) {
                 session.start();
                 var switched = changeDirectory(session, destination);
                 require(switched.success() && switched.message().contains("1 个")
@@ -1180,13 +1219,13 @@ final class PcmChecks {
                 require(!Files.exists(named) && Files.readString(conflict).equals("original")
                         && Files.readString(existing).equals("existing") && Files.isRegularFile(oldStems),
                         "migration lost a conflict or touched an unsupported file");
-                try (var cache = new StemCache(destination, data.resolve("codec"), WindowsRecycle::recycle)) {
+                try (var cache = new StemCache(destination, data.resolve("codec"), fixtureRecycler(work))) {
                     var entry = cache.lookup(identity);
                     near(cache.readWindow(entry, 1, 3).samples()[0], .125f, "migrated PCM");
                     require(cache.catalog(null, "").stream().anyMatch(track -> track.displayName().equals(title)),
                             "the complete song title was lost during migration");
                 }
-                try (var reopened = new TrackMixSession(data, () -> null)) {
+                try (var reopened = new TrackMixSession(data, () -> null, () -> null, null, null, fixtureRecycler(work))) {
                     require(reopened.cacheDirectory().equals(destination), "the selected cache directory was not saved");
                 }
                 var reset = changeDirectory(session, null);
@@ -1195,7 +1234,7 @@ final class PcmChecks {
                         "reset did not migrate the cache back to the default directory");
             }
         } finally {
-            WindowsRecycle.recycle(work);
+            deleteFixtureTree(work);
         }
     }
 
@@ -1224,7 +1263,7 @@ final class PcmChecks {
             var mix = MixSettings.DEFAULT.withVolume(3, 65).withMuted(1).withSolo(3);
             var preferences = new TrackMixOptions(24, true, true, true);
             try (var session = new TrackMixSession(directory, selected::get, () -> null,
-                    path -> StemCache.Identity.readLegacy(path).digest())) {
+                    path -> StemCache.Identity.readLegacy(path).digest(), null, fixtureRecycler(directory))) {
                 require(session.options().equals(new TrackMixOptions(23, true, true, false)),
                         "legacy mix did not preserve cache and inference preferences");
                 session.start();
@@ -1270,7 +1309,7 @@ final class PcmChecks {
                 saved.load(stream);
             }
             require(saved.size() == 4 && !saved.containsKey("preset"), "configuration still contains mixer state");
-            try (var restarted = new TrackMixSession(directory, selected::get)) {
+            try (var restarted = new TrackMixSession(directory, selected::get, () -> null, null, null, fixtureRecycler(directory))) {
                 require(restarted.options().equals(preferences), "cache or inference preferences were lost");
                 requireDefault(restarted.status().mix(), "restart after editing the mixer");
                 var presets = restarted.presets;
@@ -1291,7 +1330,7 @@ final class PcmChecks {
                         "deleted preset reappeared on restart");
             }
         } finally {
-            WindowsRecycle.recycle(directory);
+            deleteFixtureTree(directory);
         }
     }
 
@@ -1403,7 +1442,7 @@ final class PcmChecks {
 
     private static void amllNavigationChecks() throws Exception {
         var directory = Files.createTempDirectory("spw-track-mix-panel-").toAbsolutePath().normalize();
-        try (var session = new TrackMixSession(directory, () -> null)) {
+        try (var session = new TrackMixSession(directory, () -> null, () -> null, null, null, fixtureRecycler(directory))) {
             var cache = Files.createDirectory(directory.resolve("cache"));
             for (int index = 0; index < 13; index++) {
                 Files.createFile(cache.resolve("9abcdef0-%064x.jema".formatted(index)));
@@ -1439,7 +1478,7 @@ final class PcmChecks {
             require("mixer".equals(panel.render("nav", context).getFirst().get("pageKey"))
                     && session.options().cacheGiB() != 37, "returning to the mixer should discard the draft");
         } finally {
-            WindowsRecycle.recycle(directory);
+            deleteFixtureTree(directory);
         }
     }
 

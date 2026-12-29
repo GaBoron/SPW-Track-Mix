@@ -114,6 +114,11 @@ final class TrackMixSession implements AutoCloseable {
 
     TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource,
                     StemCache.Fingerprint fingerprint, LongSupplier cacheLimitBytes) {
+        this(data, currentTrack, playbackSource, fingerprint, cacheLimitBytes, WindowsRecycle::recycle);
+    }
+
+    TrackMixSession(Path data, Supplier<Track> currentTrack, PlaybackSource playbackSource,
+                    StemCache.Fingerprint fingerprint, LongSupplier cacheLimitBytes, StemCache.Recycler recycler) {
         this.data = data;
         this.currentTrack = currentTrack;
         this.playbackSource = playbackSource;
@@ -124,7 +129,7 @@ final class TrackMixSession implements AutoCloseable {
         defaultCacheDirectory = data.resolve("cache").toAbsolutePath().normalize();
         options = saved = TrackMixOptions.read(config);
         cache = new StemCache(options.cacheDirectory(defaultCacheDirectory),
-                data.resolve("codec").toAbsolutePath().normalize(), WindowsRecycle::recycle);
+                data.resolve("codec").toAbsolutePath().normalize(), recycler);
         engine = new PythonEngine(data);
     }
 
