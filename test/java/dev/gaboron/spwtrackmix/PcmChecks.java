@@ -860,6 +860,19 @@ final class PcmChecks {
         near(profile.gainFor(MixSettings.DEFAULT.withPreset(MixSettings.Preset.VOCALS)), 4f, "solo loudness");
         near(profile.gainFor(MixSettings.DEFAULT.withSolo(0).withSolo(1)), 4f / 3, "combined loudness");
         near(profile.gainFor(MixSettings.DEFAULT.withSolo(0).withVolume(0, 50)), 4f, "manual fader remains relative");
+
+        // Only the final partial block contributes to the reconstructed reference.
+        var tail = new LoudnessProfile.Analysis(rate);
+        var frame = ByteBuffer.allocate(StemCache.BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 256; i++) {
+            tail.accept(frame, 0, null, 0);
+        }
+        frame.putFloat(4, -.25f).putFloat(12, -.5f);
+        tail.accept(frame, 0, null, 0);
+        near(tail.peaks()[0], .25f, "right channel peak");
+        near(tail.peaks()[1], .5f, "second stem peak");
+        near(tail.result().gainFor(MixSettings.DEFAULT.withSolo(0)), 3f, "partial block solo");
+        near(tail.result().gainFor(MixSettings.DEFAULT.withSolo(0).withSolo(1)), 1f, "partial block correlation");
     }
 
     private static void spectrumChecks() {

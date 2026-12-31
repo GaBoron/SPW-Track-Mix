@@ -78,10 +78,13 @@ final class LoudnessProfile {
     }
 
     static final class Analysis {
+        private static final int BLOCK = 256;
+        private final float[] peaks = new float[LANES];
         private final Weighting[] stems = new Weighting[LANES * 2];
         private final Weighting[] original = new Weighting[2];
-        private final double[] weighted = new double[LANES * 2];
+        private final double[][] weighted = new double[LANES * 2][BLOCK];
         private final double[] correlated = new double[PAIRS];
+        private int buffered;
         private double reference;
         private long frames;
 
@@ -94,16 +97,29 @@ final class LoudnessProfile {
             }
         }
 
+        float[] peaks() {
+            return peaks.clone();
+        }
+
         void accept(ByteBuffer data, int offset, ByteBuffer raw, int sourceOffset) throws IOException {
             double left = 0;
             double right = 0;
             for (int stem = 0; stem < LANES; stem++) {
                 int sample = stem * 2;
                 int bytes = offset + sample * Float.BYTES;
-                weighted[sample] = stems[sample].feed(data.getFloat(bytes));
-                weighted[sample + 1] = stems[sample + 1].feed(data.getFloat(bytes + Float.BYTES));
-                left += weighted[sample];
-                right += weighted[sample + 1];
+                float l = data.getFloat(bytes);
+                float r = data.getFloat(bytes + Float.BYTES);
+                float peak = Math.max(Math.abs(l), Math.abs(r));
+                if (!Float.isFinite(peak)) {
+                    throw new IOException("音轨缓存含有无效样本");
+                }
+                peaks[stem] = Math.max(peaks[stem], peak);
+                double weightedLeft = stems[sample].feed(l);
+                double weightedRight = stems[sample + 1].feed(r);
+                weighted[sample][buffered] = weightedLeft;
+                weighted[sample + 1][buffered] = weightedRight;
+                left += weightedLeft;
+                right += weightedRight;
             }
             if (raw != null) {
                 float dryLeft = raw.getFloat(sourceOffset);
@@ -115,17 +131,33 @@ final class LoudnessProfile {
                 right = original[1].feed(dryRight);
             }
             reference += left * left + right * right;
+            frames++;
+            if (++buffered == BLOCK) {
+                accumulate();
+            }
+        }
+
+        // Keep each pair's running sum local while preserving frame order.
+        private void accumulate() {
             int pair = 0;
             for (int first = 0; first < weighted.length; first += 2) {
+                double[] left = weighted[first];
+                double[] right = weighted[first + 1];
                 for (int second = 0; second <= first; second += 2) {
-                    correlated[pair++] += weighted[first] * weighted[second]
-                            + weighted[first + 1] * weighted[second + 1];
+                    double[] otherLeft = weighted[second];
+                    double[] otherRight = weighted[second + 1];
+                    double sum = correlated[pair];
+                    for (int i = 0; i < buffered; i++) {
+                        sum += left[i] * otherLeft[i] + right[i] * otherRight[i];
+                    }
+                    correlated[pair++] = sum;
                 }
             }
-            frames++;
+            buffered = 0;
         }
 
         LoudnessProfile result() {
+            accumulate();
             var average = correlated.clone();
             for (int index = 0; index < average.length; index++) {
                 average[index] /= frames;

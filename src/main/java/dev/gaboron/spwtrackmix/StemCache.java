@@ -256,11 +256,10 @@ final class StemCache implements AutoCloseable {
         ByteBuffer metadata = ordered(JEMA_METADATA_BYTES);
         try (var input = FileChannel.open(raw, StandardOpenOption.READ);
              var reference = original == null ? null : FileChannel.open(original, StandardOpenOption.READ)) {
-            var peaks = new float[MixSettings.STEMS];
             var analysis = new LoudnessProfile.Analysis(rate);
-            scan(input, dataBytes, peaks, analysis, reference, task);
+            scan(input, dataBytes, analysis, reference, task);
             metadata.putInt(MAGIC).putInt(JEMA_METADATA_VERSION);
-            for (float peak : peaks) {
+            for (float peak : analysis.peaks()) {
                 metadata.putFloat(peak);
             }
             analysis.result().write(metadata);
@@ -483,7 +482,7 @@ final class StemCache implements AutoCloseable {
         return name != null && name.quick();
     }
 
-    private static void scan(FileChannel input, long bytes, float[] peaks,
+    private static void scan(FileChannel input, long bytes,
                              LoudnessProfile.Analysis analysis, FileChannel original, PythonEngine.Task task)
             throws IOException {
         long remaining = bytes;
@@ -502,14 +501,6 @@ final class StemCache implements AutoCloseable {
                 source.flip();
             }
             for (int offset = 0; offset < size; offset += BYTES_PER_FRAME) {
-                for (int stem = 0; stem < peaks.length; stem++) {
-                    int index = offset + stem * 2 * Float.BYTES;
-                    float max = Math.max(Math.abs(chunk.getFloat(index)), Math.abs(chunk.getFloat(index + 4)));
-                    if (!Float.isFinite(max)) {
-                        throw new IOException("音轨缓存含有无效样本");
-                    }
-                    peaks[stem] = Math.max(peaks[stem], max);
-                }
                 analysis.accept(chunk, offset, source, offset / FLOATS_PER_FRAME * 2);
             }
             remaining -= size;
