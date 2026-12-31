@@ -45,8 +45,9 @@ final class FlacWriter implements AutoCloseable {
     private final MessageDigest md5;
     private final int[] left = new int[BLOCK_SIZE];
     private final int[] right = new int[BLOCK_SIZE];
-    private final int[] residualsLeft = new int[BLOCK_SIZE];
-    private final int[] residualsRight = new int[BLOCK_SIZE];
+    private final int[] residuals = new int[BLOCK_SIZE];
+    private final int[] riceParams = new int[1 << MAX_PARTITION_ORDER];
+    private final int[] bestRiceParams = new int[1 << MAX_PARTITION_ORDER];
     private final byte[] md5Buffer = new byte[BLOCK_SIZE * CHANNELS * 3];
     private final BitWriter bits = new BitWriter(BLOCK_SIZE * CHANNELS * 4 + 128);
     private int buffered;
@@ -330,8 +331,8 @@ final class FlacWriter implements AutoCloseable {
 
         bits.reset();
         writeFrameHeader(count);
-        writeSubframe(left, residualsLeft, count);
-        writeSubframe(right, residualsRight, count);
+        writeSubframe(left, count);
+        writeSubframe(right, count);
         bits.alignToByte();
         int crc16 = crc16(bits.buffer, bits.size);
         bits.writeByte(crc16 >>> 8);
@@ -374,7 +375,7 @@ final class FlacWriter implements AutoCloseable {
         bits.writeByte(crc8(bits.buffer, bits.size));
     }
 
-    private void writeSubframe(int[] samples, int[] residuals, int count) {
+    private void writeSubframe(int[] samples, int count) {
         if (isConstant(samples, count)) {
             bits.writeByte(0); // type = CONSTANT (000000), no wasted bits
             bits.writeSigned(samples[0], BITS_PER_SAMPLE);
@@ -389,7 +390,7 @@ final class FlacWriter implements AutoCloseable {
         int maxOrder = Math.min(MAX_FIXED_ORDER, count);
 
         for (int order = 0; order <= maxOrder; order++) {
-            computeResiduals(samples, residuals, count, order);
+            computeFoldedResiduals(samples, count, order);
             for (int partOrder = 0; partOrder <= MAX_PARTITION_ORDER; partOrder++) {
                 int partitions = 1 << partOrder;
                 if ((count & (partitions - 1)) != 0) {
@@ -399,9 +400,20 @@ final class FlacWriter implements AutoCloseable {
                 if (partSize < order || partSize == 0) {
                     continue;
                 }
-                boolean fiveBit = needsFiveBitRice(residuals, count, order, partitions, partSize);
-                long cost = estimateFixedBits(residuals, count, order, partitions, partSize, fiveBit);
+                long cost = 8L + (long) order * BITS_PER_SAMPLE + 2 + 4;
+                boolean fiveBit = false;
+                int start = order;
+                for (int part = 0; part < partitions; part++) {
+                    int end = (part + 1) * partSize;
+                    cost += planPartition(start, end, part);
+                    fiveBit |= riceParams[part] > 14;
+                    start = end;
+                }
+                // All partitions share the parameter width. If every winner fits
+                // in four bits, restricting the search to four bits changes none.
+                cost += partitions * (fiveBit ? 5 : 4);
                 if (cost < bestBits) {
+                    System.arraycopy(riceParams, 0, bestRiceParams, 0, partitions);
                     bestBits = cost;
                     bestOrder = order;
                     bestPartitionOrder = partOrder;
@@ -418,7 +430,7 @@ final class FlacWriter implements AutoCloseable {
             return;
         }
 
-        computeResiduals(samples, residuals, count, bestOrder);
+        computeFoldedResiduals(samples, count, bestOrder);
         bits.writeByte((8 + bestOrder) << 1); // type = FIXED (001000..001100)
         for (int i = 0; i < bestOrder; i++) {
             bits.writeSigned(samples[i], BITS_PER_SAMPLE);
@@ -429,15 +441,13 @@ final class FlacWriter implements AutoCloseable {
         int partitions = 1 << bestPartitionOrder;
         int partSize = count >> bestPartitionOrder;
         int paramBits = bestFiveBit ? 5 : 4;
-        int maxParam = bestFiveBit ? 30 : 14;
         int index = bestOrder;
         for (int part = 0; part < partitions; part++) {
             int n = part == 0 ? partSize - bestOrder : partSize;
-            int k = chooseRiceParam(residuals, index, n, maxParam);
+            int k = bestRiceParams[part];
             bits.writeBits(k, paramBits);
             for (int i = 0; i < n; i++) {
-                int r = residuals[index + i];
-                int u = (r << 1) ^ (r >> 31);
+                int u = residuals[index + i];
                 bits.writeUnary(u >>> k);
                 if (k > 0) {
                     bits.writeBits(u & ((1 << k) - 1), k);
@@ -457,7 +467,7 @@ final class FlacWriter implements AutoCloseable {
         return true;
     }
 
-    private static void computeResiduals(int[] samples, int[] residuals, int count, int order) {
+    private void computeFoldedResiduals(int[] samples, int count, int order) {
         switch (order) {
             case 0 -> System.arraycopy(samples, 0, residuals, 0, count);
             case 1 -> {
@@ -483,70 +493,56 @@ final class FlacWriter implements AutoCloseable {
             }
             default -> throw new IllegalArgumentException("Invalid fixed order: " + order);
         }
+        for (int i = order; i < count; i++) {
+            int r = residuals[i];
+            residuals[i] = (r << 1) ^ (r >> 31);
+        }
     }
 
-    private static boolean needsFiveBitRice(int[] residuals, int count, int order, int partitions, int partSize) {
-        int index = order;
-        for (int part = 0; part < partitions; part++) {
-            int n = part == 0 ? partSize - order : partSize;
-            if (chooseRiceParam(residuals, index, n, 30) > 14) {
-                return true;
-            }
-            index += n;
-        }
-        return false;
-    }
-
-    private static long estimateFixedBits(int[] residuals, int count, int order, int partitions, int partSize,
-                                          boolean fiveBit) {
-        int paramBits = fiveBit ? 5 : 4;
-        int maxParam = fiveBit ? 30 : 14;
-        long total = 8L + (long) order * BITS_PER_SAMPLE + 2 + 4;
-        int index = order;
-        for (int part = 0; part < partitions; part++) {
-            int n = part == 0 ? partSize - order : partSize;
-            int k = chooseRiceParam(residuals, index, n, maxParam);
-            total += paramBits + partitionCost(residuals, index, n, k);
-            index += n;
-        }
-        return total;
-    }
-
-    private static int chooseRiceParam(int[] residuals, int start, int length, int maxParam) {
-        if (length <= 0) {
-            return 0;
-        }
+    private long planPartition(int start, int end, int part) {
+        int length = end - start;
         long sum = 0;
-        for (int i = 0; i < length; i++) {
-            int r = residuals[start + i];
-            sum += (r << 1) ^ (r >> 31);
+        for (int i = start; i < end; i++) {
+            sum += residuals[i];
         }
         if (sum == 0) {
-            return 0;
+            riceParams[part] = 0;
+            return length;
         }
-        long mean = sum / length;
-        int guess = mean == 0 ? 0 : 63 - Long.numberOfLeadingZeros(mean);
-        int lo = Math.max(0, guess - 1);
-        int hi = Math.min(maxParam, guess + 2);
-        int bestK = lo;
-        long bestCost = Long.MAX_VALUE;
-        for (int k = lo; k <= hi; k++) {
-            long cost = partitionCost(residuals, start, length, k);
-            if (cost < bestCost) {
-                bestCost = cost;
-                bestK = k;
-            }
-        }
-        return bestK;
-    }
 
-    private static long partitionCost(int[] residuals, int start, int length, int k) {
-        long total = (long) length * (1 + k);
-        for (int i = 0; i < length; i++) {
-            int r = residuals[start + i];
-            total += ((r << 1) ^ (r >> 31)) >>> k;
+        // With 24-bit samples and order <= 4, folded residuals are below
+        // 2^28, so the largest candidate (guess + 2) never exceeds 29.
+        int guess = Math.max(0, 63 - Long.numberOfLeadingZeros(sum / length));
+        int low = Math.max(0, guess - 1);
+        long cost0 = (long) length * (1 + low);
+        long cost1 = cost0 + length;
+        long cost2 = cost1 + length;
+        long cost3 = cost2 + length;
+        for (int i = start; i < end; i++) {
+            int quotient = residuals[i] >>> low;
+            cost0 += quotient;
+            cost1 += quotient >>> 1;
+            cost2 += quotient >>> 2;
+            cost3 += quotient >>> 3;
         }
-        return total;
+
+        // Preserve the smaller parameter on ties. Guess zero only considers 0..2.
+        int k = low;
+        long best = cost0;
+        if (cost1 < best) {
+            best = cost1;
+            k = low + 1;
+        }
+        if (cost2 < best) {
+            best = cost2;
+            k = low + 2;
+        }
+        if (guess > 0 && cost3 < best) {
+            best = cost3;
+            k = low + 3;
+        }
+        riceParams[part] = k;
+        return best;
     }
 
     private void writeUtf8(int value) {
