@@ -48,6 +48,9 @@ final class FlacWriterFaultChecks {
             checkFinishMoveDirectFailure(temp);
             checkFinishMoveFallbackFailure(temp);
             checkFinishMoveFallbackSuccess(temp);
+            checkNoOverwriteRejectsExistingAtInit(temp);
+            checkNoOverwritePreservesConcurrentTargetAtFinish(temp);
+            checkNoOverwriteSucceedsWhenAbsent(temp);
         } finally {
             deleteTree(temp);
         }
@@ -345,6 +348,60 @@ final class FlacWriterFaultChecks {
         require(replaced.length > 4 && replaced[0] == 'f' && replaced[1] == 'L'
                         && replaced[2] == 'a' && replaced[3] == 'C',
                 "target file was not replaced with valid FLAC stream");
+    }
+
+    private static void checkNoOverwriteRejectsExistingAtInit(Path root) throws Exception {
+        Path dir = Files.createDirectory(root.resolve("no-overwrite-init"));
+        Path target = writeExistingTarget(dir);
+        expectIoFailure(
+                () -> new FlacWriter(target, 48000, 128, AudioMetadata.EMPTY, false),
+                FlacWriter.TARGET_EXISTS_MESSAGE);
+        assertNoPendingFiles(dir);
+        assertTargetIntact(target);
+    }
+
+    private static void checkNoOverwritePreservesConcurrentTargetAtFinish(Path root) throws Exception {
+        Path dir = Files.createDirectory(root.resolve("no-overwrite-concurrent"));
+        Path target = dir.resolve("appeared.flac");
+        var openedChannel = new AtomicReference<FaultChannel>();
+        var moveOptions = new AtomicReference<CopyOption[]>();
+        FlacWriter.Io io = customIo(
+                pending -> {
+                    FaultChannel channel = FaultChannel.open(pending);
+                    openedChannel.set(channel);
+                    return channel;
+                },
+                (source, destination, options) -> {
+                    moveOptions.set(options);
+                    Files.move(source, destination, options);
+                });
+        expectIoFailure(() -> {
+            try (var writer = new FlacWriter(target, 48000, 128, AudioMetadata.EMPTY, false, io)) {
+                writer.writeFrames(samplePcm(128), 128);
+                // Simulate another process or earlier queued job creating the target before finalization.
+                Files.write(target, EXISTING_TARGET_BYTES);
+                writer.finish();
+            }
+        }, FlacWriter.TARGET_EXISTS_MESSAGE);
+        require(moveOptions.get() != null && moveOptions.get().length == 0,
+                "no-overwrite move must omit REPLACE_EXISTING and ATOMIC_MOVE");
+        assertChannelClosed(openedChannel.get(), "concurrent target appearance");
+        assertNoPendingFiles(dir);
+        assertTargetIntact(target);
+    }
+
+    private static void checkNoOverwriteSucceedsWhenAbsent(Path root) throws Exception {
+        Path dir = Files.createDirectory(root.resolve("no-overwrite-absent"));
+        Path target = dir.resolve("fresh.flac");
+        try (var writer = new FlacWriter(target, 48000, 128, AudioMetadata.ofTitle("Fresh"), false)) {
+            writer.writeFrames(samplePcm(128), 128);
+            writer.finish();
+        }
+        assertNoPendingFiles(dir);
+        byte[] written = Files.readAllBytes(target);
+        require(written.length > 4 && written[0] == 'f' && written[1] == 'L'
+                        && written[2] == 'a' && written[3] == 'C',
+                "fresh no-overwrite export did not produce a valid FLAC stream");
     }
 
     @FunctionalInterface

@@ -7,7 +7,9 @@ import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.CopyOption;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -20,6 +22,7 @@ import java.security.NoSuchAlgorithmException;
  */
 final class FlacWriter implements AutoCloseable {
     static final int BLOCK_SIZE = 4096;
+    static final String TARGET_EXISTS_MESSAGE = "目标文件已存在，未覆盖";
     private static final int BITS_PER_SAMPLE = 24;
     private static final int CHANNELS = 2;
     private static final int STREAMINFO_LENGTH = 34;
@@ -37,6 +40,7 @@ final class FlacWriter implements AutoCloseable {
     private final Path destination;
     private final Path pending;
     private final FileChannel channel;
+    private final boolean overwriteExisting;
     private final Io io;
     private final int sampleRate;
     private final long totalFrames;
@@ -63,10 +67,20 @@ final class FlacWriter implements AutoCloseable {
     }
 
     FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata) throws IOException {
-        this(destination, sampleRate, totalFrames, metadata, Io.DEFAULT);
+        this(destination, sampleRate, totalFrames, metadata, true, Io.DEFAULT);
+    }
+
+    FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata, boolean overwriteExisting)
+            throws IOException {
+        this(destination, sampleRate, totalFrames, metadata, overwriteExisting, Io.DEFAULT);
     }
 
     FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata, Io io) throws IOException {
+        this(destination, sampleRate, totalFrames, metadata, true, io);
+    }
+
+    FlacWriter(Path destination, int sampleRate, long totalFrames, AudioMetadata metadata, boolean overwriteExisting,
+               Io io) throws IOException {
         if (sampleRate < 8000 || sampleRate > 384000) {
             throw new IllegalArgumentException("不支持的 FLAC 采样率: " + sampleRate);
         }
@@ -74,6 +88,7 @@ final class FlacWriter implements AutoCloseable {
             throw new IllegalArgumentException("无效的 FLAC 帧数: " + totalFrames);
         }
         this.destination = destination.toAbsolutePath().normalize();
+        this.overwriteExisting = overwriteExisting;
         this.sampleRate = sampleRate;
         this.totalFrames = totalFrames;
         this.streamBlockSize = (int) Math.min(BLOCK_SIZE, totalFrames);
@@ -84,6 +99,9 @@ final class FlacWriter implements AutoCloseable {
             throw new AssertionError(impossible);
         }
         this.io = io;
+        if (!overwriteExisting && Files.exists(this.destination, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(TARGET_EXISTS_MESSAGE);
+        }
         Path parent = this.destination.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -162,10 +180,20 @@ final class FlacWriter implements AutoCloseable {
             writeAt(ByteBuffer.wrap(md5.digest()), MD5_OFFSET);
             channel.force(false);
             channel.close();
-            try {
-                io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException fallback) {
-                io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
+            if (overwriteExisting) {
+                try {
+                    io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException fallback) {
+                    io.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } else {
+                // Omit ATOMIC_MOVE on Windows because the JDK maps it to MOVEFILE_REPLACE_EXISTING even without
+                // REPLACE_EXISTING. A plain same-directory move fails atomically if the target appeared concurrently.
+                try {
+                    io.move(pending, destination);
+                } catch (FileAlreadyExistsException exists) {
+                    throw new IOException(TARGET_EXISTS_MESSAGE, exists);
+                }
             }
             finished = true;
             closed = true;

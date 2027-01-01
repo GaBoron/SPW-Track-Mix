@@ -1176,6 +1176,56 @@ final class PcmChecks {
                 require(!Files.exists(exportDir.resolve("a-cancelled.flac")), "cancelled export A still wrote output");
                 require(!Files.exists(entryA.path()) && Files.isRegularFile(entryC.path()),
                         "cancelling export A did not restore cache limit while preserving active track C");
+
+                // 3. Queued exports whose target did not exist when chosen must not overwrite files that appear later.
+                limit.set(Long.MAX_VALUE);
+                Path sharedTarget = exportDir.resolve("shared-new.flac");
+                Path externalTarget = exportDir.resolve("external-new.flac");
+                Path confirmedTarget = exportDir.resolve("confirmed-existing.flac");
+                byte[] externalBytes = "created-while-waiting".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                byte[] confirmedOriginal = "confirmed-overwrite-target".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                Files.write(confirmedTarget, confirmedOriginal);
+
+                var doneFirstShared = new CompletableFuture<TrackMixJobs.Result>();
+                var doneSecondShared = new CompletableFuture<TrackMixJobs.Result>();
+                var doneExternal = new CompletableFuture<TrackMixJobs.Result>();
+                var doneConfirmed = new CompletableFuture<TrackMixJobs.Result>();
+                var reqCShared = new TrackMixSession.ExportRequest(trackC, idC, entryC, vocals, exportDir, "shared-new.flac");
+                var reqCExternal = new TrackMixSession.ExportRequest(trackC, idC, entryC, vocals, exportDir, "external-new.flac");
+                var reqCConfirmed = new TrackMixSession.ExportRequest(trackC, idC, entryC, vocals, exportDir, "confirmed-existing.flac");
+
+                require(session.exportMix(reqCShared, sharedTarget, doneFirstShared::complete),
+                        "first shared-target export not queued");
+                require(session.exportMix(reqCShared, sharedTarget, doneSecondShared::complete),
+                        "second shared-target export not queued");
+                require(session.exportMix(reqCExternal, externalTarget, doneExternal::complete),
+                        "external-target export not queued");
+                require(session.exportMix(reqCConfirmed, confirmedTarget, doneConfirmed::complete),
+                        "confirmed-overwrite export not queued");
+                // Simulate a file appearing at externalTarget while the export is waiting in the queue.
+                Files.write(externalTarget, externalBytes);
+
+                var firstSharedResult = doneFirstShared.get(10, TimeUnit.SECONDS);
+                var secondSharedResult = doneSecondShared.get(10, TimeUnit.SECONDS);
+                var externalResult = doneExternal.get(10, TimeUnit.SECONDS);
+                var confirmedResult = doneConfirmed.get(10, TimeUnit.SECONDS);
+
+                require(firstSharedResult.success(), "first shared-target export failed: " + firstSharedResult.message());
+                require(!secondSharedResult.success() && FlacWriter.TARGET_EXISTS_MESSAGE.equals(secondSharedResult.message()),
+                        "second shared-target export should have refused overwrite, got: " + secondSharedResult);
+                require(!externalResult.success() && FlacWriter.TARGET_EXISTS_MESSAGE.equals(externalResult.message()),
+                        "queued export should have refused to overwrite externally created file, got: " + externalResult);
+                require(java.util.Arrays.equals(externalBytes, Files.readAllBytes(externalTarget)),
+                        "externally created file was modified by queued export");
+                require(confirmedResult.success(), "confirmed overwrite export failed: " + confirmedResult.message());
+                byte[] confirmedExported = Files.readAllBytes(confirmedTarget);
+                require(confirmedExported.length > 4 && confirmedExported[0] == 'f' && confirmedExported[1] == 'L'
+                                && confirmedExported[2] == 'a' && confirmedExported[3] == 'C',
+                        "confirmed overwrite target was not replaced with valid FLAC");
+                try (var entries = Files.list(exportDir)) {
+                    require(entries.noneMatch(p -> p.getFileName().toString().startsWith(".trackmix-export-")),
+                            "rejected overwrite left behind a .pending file");
+                }
             }
         } finally {
             try (var stream = Files.walk(work)) {

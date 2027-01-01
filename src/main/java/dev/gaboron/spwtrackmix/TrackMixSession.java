@@ -328,6 +328,17 @@ final class TrackMixSession implements AutoCloseable {
             return false;
         }
         Path target = destination.toAbsolutePath().normalize();
+        // Only paths already present when chosen passed the save dialog's overwrite confirmation.
+        boolean overwriteExisting = Files.exists(target, LinkOption.NOFOLLOW_LINKS);
+        return exportMix(request, target, overwriteExisting, finished);
+    }
+
+    boolean exportMix(ExportRequest request, Path destination, boolean overwriteExisting,
+                      Consumer<TrackMixJobs.Result> finished) {
+        if (closed || request == null || destination == null) {
+            return false;
+        }
+        Path target = destination.toAbsolutePath().normalize();
         String digest = !request.mix.original() && request.identity != null ? request.identity.digest() : null;
         if (digest != null) {
             cache.pinDigest(digest);
@@ -335,7 +346,7 @@ final class TrackMixSession implements AutoCloseable {
         boolean queued = false;
         try {
             queued = jobs.export(request.track.title,
-                    task -> exportFlac(request, target, task),
+                    task -> exportFlac(request, target, overwriteExisting, task),
                     finished,
                     digest == null ? null : () -> releaseExportPin(digest));
             return queued;
@@ -374,20 +385,23 @@ final class TrackMixSession implements AutoCloseable {
         }
     }
 
-    private String exportFlac(ExportRequest request, Path target, PythonEngine.Task task)
+    private String exportFlac(ExportRequest request, Path target, boolean overwriteExisting, PythonEngine.Task task)
             throws IOException {
         Path parent = target.getParent();
         if (parent == null || !Files.isDirectory(parent)) {
             throw new IOException("导出目录不存在");
         }
+        if (!overwriteExisting && Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(FlacWriter.TARGET_EXISTS_MESSAGE);
+        }
         AudioMetadata sourceMetadata = readSourceMetadata(cache, request.track.path);
         if (request.mix.original()) {
             AudioMetadata metadata = sourceMetadata.withTrackMix(request.mix, request.entry, request.track.title);
-            exportOriginalToFlac(request.track, target, metadata, task);
+            exportOriginalToFlac(request.track, target, metadata, overwriteExisting, task);
         } else {
             StemCache.Entry entry = resolveExportEntry(cache, request);
             AudioMetadata metadata = sourceMetadata.withTrackMix(request.mix, entry, request.track.title);
-            exportStemsToFlac(cache, entry, request.mix, metadata, target, task);
+            exportStemsToFlac(cache, entry, request.mix, metadata, target, overwriteExisting, task);
         }
         rememberExportDirectory(parent);
         return "已导出 " + target.getFileName();
@@ -417,7 +431,8 @@ final class TrackMixSession implements AutoCloseable {
         }
     }
 
-    private void exportOriginalToFlac(Track track, Path target, AudioMetadata metadata, PythonEngine.Task task)
+    private void exportOriginalToFlac(Track track, Path target, AudioMetadata metadata, boolean overwriteExisting,
+                                      PythonEngine.Task task)
             throws IOException {
         Path stagingParent = cache.root().resolve("jobs");
         Files.createDirectories(stagingParent);
@@ -436,7 +451,7 @@ final class TrackMixSession implements AutoCloseable {
             var stereo = new float[FlacWriter.BLOCK_SIZE * 2];
             long doneBytes = 0;
             try (var input = java.nio.channels.FileChannel.open(tempPcm, java.nio.file.StandardOpenOption.READ);
-                 var flac = new FlacWriter(target, format.rate(), format.frames(), metadata)) {
+                 var flac = new FlacWriter(target, format.rate(), format.frames(), metadata, overwriteExisting)) {
                 task.measure("export-flac", OperationProgress.Unit.BYTES, 0, totalBytes);
                 int remaining = format.frames();
                 while (remaining > 0) {
@@ -475,13 +490,19 @@ final class TrackMixSession implements AutoCloseable {
 
     static void exportStemsToFlac(StemCache cache, StemCache.Entry entry, MixSettings mix,
                                   AudioMetadata metadata, Path target, PythonEngine.Task task) throws IOException {
+        exportStemsToFlac(cache, entry, mix, metadata, target, true, task);
+    }
+
+    static void exportStemsToFlac(StemCache cache, StemCache.Entry entry, MixSettings mix,
+                                  AudioMetadata metadata, Path target, boolean overwriteExisting,
+                                  PythonEngine.Task task) throws IOException {
         int totalFrames = entry.frames();
         int chunk = Math.min(StemCache.MAX_WINDOW_FRAMES, 65_536);
         long totalBytes = (long) totalFrames * AudioFormat.FLOAT_FRAME_BYTES;
         var renderer = new RealtimeStemMixer.Offline(entry, mix);
         var stereo = new float[chunk * 2];
         long doneBytes = 0;
-        try (var flac = new FlacWriter(target, entry.rate(), totalFrames, metadata)) {
+        try (var flac = new FlacWriter(target, entry.rate(), totalFrames, metadata, overwriteExisting)) {
             task.measure("export-flac", OperationProgress.Unit.BYTES, 0, totalBytes);
             for (int start = 0; start < totalFrames; start += chunk) {
                 task.check();
