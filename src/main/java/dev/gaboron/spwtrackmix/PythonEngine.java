@@ -12,6 +12,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -23,6 +24,54 @@ import static dev.gaboron.spwtrackmix.OperationProgress.Unit.FILES;
 
 final class PythonEngine {
     private static final String VERSION = "0.48.0";
+    private static final String TORCH_VERSION = "2.10.0";
+    private static final String TORCHVISION_VERSION = "0.25.0";
+    private static final List<String> RUNTIME_PACKAGES = List.of(
+            "audio-separator[cpu]==" + VERSION,
+            "torch==" + TORCH_VERSION,
+            "torchvision==" + TORCHVISION_VERSION,
+            "audioread==3.0.1");
+    // Exercise the actual separation imports (including BSRoformer -> beartype) rather than package metadata alone.
+    static final String RUNTIME_CHECK =
+            "from importlib.metadata import version; "
+                    + "assert version('audio-separator') == '" + VERSION + "'; "
+                    + "import numpy, scipy.signal, yaml, torch, onnxruntime, audioread; "
+                    + "assert torch.__version__.split('+')[0] == '" + TORCH_VERSION + "'; "
+                    + "from audio_separator.separator.roformer.roformer_loader import RoformerLoader; "
+                    + "from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer";
+    static final String TORCH_CHECK =
+            "import torch; assert torch.__version__.split('+')[0] == '" + TORCH_VERSION + "'";
+    static final String BROKEN_PACKAGES_CHECK = """
+            import csv
+            from importlib.metadata import distribution, distributions
+            from pathlib import PurePosixPath
+            seen = set()
+            skip = {'torch', 'torchvision', 'pip', 'setuptools', 'wheel'}
+            ignored = {'RECORD', 'INSTALLER', 'direct_url.json', 'REQUESTED'}
+            for dist in distributions():
+                name = dist.metadata['Name']
+                if not name:
+                    continue
+                key = name.lower().replace('_', '-')
+                if key in seen or key in skip:
+                    continue
+                seen.add(key)
+                active = distribution(name)
+                record = active.read_text('RECORD')
+                if not record:
+                    continue
+                for row in csv.reader(record.splitlines()):
+                    if not row:
+                        continue
+                    rel = PurePosixPath(row[0])
+                    if '__pycache__' in rel.parts or rel.name in ignored:
+                        continue
+                    path = active.locate_file(row[0])
+                    expected = int(row[2]) if len(row) > 2 and row[2] else None
+                    if not path.is_file() or (expected is not None and path.stat().st_size != expected):
+                        print(f'broken\\t{name}=={active.version}')
+                        break
+            """;
     private static final Pattern PIP_PROGRESS = Pattern.compile("Progress (\\d+) of (\\d+)");
     private static final List<String> MODEL_FILES = List.of("BS-Rofo-SW-Fixed.ckpt", "BS-Rofo-SW-Fixed.yaml",
             "BS-Rofo-SW-Fixed.ckpt.part", "BS-Rofo-SW-Fixed.yaml.part");
@@ -114,29 +163,110 @@ final class PythonEngine {
     private void ensureRuntime(Task task) throws IOException, InterruptedException {
         task.stage("runtime");
         if (!Files.isRegularFile(python)) {
-            run(task, List.of("py", "-3.13", "-m", "venv", runtime.resolve("python").toString()));
+            createVenv(task, false);
         }
-        try {
-            run(task, List.of(python.toString(), "-c",
-                    "from importlib.metadata import version; assert version('audio-separator') == '" + VERSION
-                            + "'; import torch; assert torch.__version__.split('+')[0] == '2.10.0'; import onnxruntime; import audioread"));
+        if (isRuntimeReady(task)) {
             return;
-        } catch (WorkerFailure missing) {
-            task.check();
+        }
+        if (!hasPip(task)) {
+            createVenv(task, true);
+        }
+        installRuntime(task);
+        if (isRuntimeReady(task)) {
+            return;
         }
 
-        if (hasNvidia(task)) {
-            try {
-                installTorch(task, "cu128");
-            } catch (WorkerFailure cudaUnavailable) {
-                task.check();
-                installTorch(task, "cpu");
+        // Metadata can remain after an interrupted install even when package files are missing or truncated.
+        List<String> broken = findBrokenPackages(task);
+        if (!broken.isEmpty()) {
+            reinstallPackages(task, broken);
+            if (isRuntimeReady(task)) {
+                return;
             }
-        } else {
-            installTorch(task, "cpu");
         }
-        install(task, List.of(
-                "audio-separator[cpu]==" + VERSION, "torch==2.10.0", "torchvision==0.25.0", "audioread==3.0.1"));
+
+        // Pip succeeded above, so the venv itself is damaged beyond targeted package repair; rebuild cleanly.
+        createVenv(task, true);
+        installTorch(task, false);
+        install(task, RUNTIME_PACKAGES);
+        probeRuntime(task);
+    }
+
+    private void createVenv(Task task, boolean clear) throws IOException, InterruptedException {
+        task.stage("runtime");
+        var command = new ArrayList<>(List.of("py", "-3.13", "-m", "venv"));
+        if (clear) {
+            command.add("--clear");
+        }
+        command.add(runtime.resolve("python").toString());
+        run(task, command);
+    }
+
+    private void probeRuntime(Task task) throws IOException, InterruptedException {
+        run(task, List.of(python.toString(), "-c", RUNTIME_CHECK));
+    }
+
+    private boolean isRuntimeReady(Task task) throws IOException, InterruptedException {
+        try {
+            probeRuntime(task);
+            return true;
+        } catch (WorkerFailure missing) {
+            task.check();
+            return false;
+        }
+    }
+
+    private boolean hasPip(Task task) throws IOException, InterruptedException {
+        try {
+            run(task, List.of(python.toString(), "-m", "pip", "--version"));
+            return true;
+        } catch (WorkerFailure broken) {
+            task.check();
+            return false;
+        }
+    }
+
+    private boolean hasTorch(Task task) throws IOException, InterruptedException {
+        try {
+            run(task, List.of(python.toString(), "-c", TORCH_CHECK));
+            return true;
+        } catch (WorkerFailure missing) {
+            task.check();
+            return false;
+        }
+    }
+
+    private void installRuntime(Task task) throws IOException, InterruptedException {
+        if (!hasTorch(task)) {
+            installTorch(task, false);
+            if (!hasTorch(task)) {
+                installTorch(task, true);
+            }
+        }
+        install(task, RUNTIME_PACKAGES);
+    }
+
+    private List<String> findBrokenPackages(Task task) throws IOException, InterruptedException {
+        var specs = new ArrayList<String>();
+        try {
+            run(task, List.of(python.toString(), "-c", BROKEN_PACKAGES_CHECK), false, specs);
+        } catch (WorkerFailure ignored) {
+            task.check();
+            return List.of();
+        }
+        return specs.stream()
+                .filter(line -> line.startsWith("broken\t"))
+                .map(line -> line.substring("broken\t".length()).trim())
+                .filter(spec -> spec.contains("=="))
+                .toList();
+    }
+
+    private void reinstallPackages(Task task, List<String> specs) throws IOException, InterruptedException {
+        var args = new ArrayList<String>(specs.size() + 2);
+        args.add("--force-reinstall");
+        args.add("--no-deps");
+        args.addAll(specs);
+        install(task, args);
     }
 
     private boolean hasNvidia(Task task) throws InterruptedException {
@@ -148,9 +278,30 @@ final class PythonEngine {
         }
     }
 
-    private void installTorch(Task task, String build) throws IOException, InterruptedException {
-        install(task, List.of(
-                "--index-url", "https://download.pytorch.org/whl/" + build, "torch==2.10.0+" + build, "torchvision==0.25.0+" + build));
+    private void installTorch(Task task, boolean forceReinstall) throws IOException, InterruptedException {
+        if (hasNvidia(task)) {
+            try {
+                installTorchBuild(task, "cu128", forceReinstall);
+            } catch (WorkerFailure cudaUnavailable) {
+                task.check();
+                installTorchBuild(task, "cpu", forceReinstall);
+            }
+        } else {
+            installTorchBuild(task, "cpu", forceReinstall);
+        }
+    }
+
+    private void installTorchBuild(Task task, String build, boolean forceReinstall) throws IOException, InterruptedException {
+        var args = new ArrayList<String>();
+        if (forceReinstall) {
+            args.add("--force-reinstall");
+            args.add("--no-deps");
+        }
+        args.add("--index-url");
+        args.add("https://download.pytorch.org/whl/" + build);
+        args.add("torch==" + TORCH_VERSION + "+" + build);
+        args.add("torchvision==" + TORCHVISION_VERSION + "+" + build);
+        install(task, args);
     }
 
     private void install(Task task, List<String> packages) throws IOException, InterruptedException {
@@ -159,28 +310,38 @@ final class PythonEngine {
                 "--disable-pip-version-check", "--progress-bar", "raw"));
         command.addAll(packages);
         try {
-            run(task, command, true);
+            run(task, command, true, null);
         } catch (WorkerFailure error) {
             // Older bundled pip versions can reject raw progress before starting the install.
             if (!error.getMessage().contains("--progress-bar: invalid choice: 'raw'")) throw error;
             task.check();
             command.remove("raw");
             command.remove("--progress-bar");
-            run(task, command, true);
+            run(task, command, true, null);
         }
     }
 
     private void run(Task task, List<String> command) throws IOException, InterruptedException {
-        run(task, command, false);
+        run(task, command, false, null);
     }
 
-    private void run(Task task, List<String> command, boolean pip) throws IOException, InterruptedException {
+    static void sanitizeEnvironment(Map<String, String> environment) {
+        // Isolate the managed venv from host Python environment variables and user site-packages.
+        environment.remove("PYTHONPATH");
+        environment.remove("PYTHONHOME");
+        environment.remove("PYTHONSTARTUP");
+        environment.put("PYTHONNOUSERSITE", "1");
+        environment.put("PYTHONIOENCODING", "utf-8");
+        environment.put("PYTHONUTF8", "1");
+        environment.put("PYTHONDONTWRITEBYTECODE", "1");
+        environment.put("OMP_NUM_THREADS", "6");
+    }
+
+    private void run(Task task, List<String> command, boolean pip, List<String> output)
+            throws IOException, InterruptedException {
         task.check();
         var builder = new ProcessBuilder(command).directory(root.toFile()).redirectErrorStream(true);
-        builder.environment().put("PYTHONIOENCODING", "utf-8");
-        builder.environment().put("PYTHONUTF8", "1");
-        builder.environment().put("PYTHONDONTWRITEBYTECODE", "1");
-        builder.environment().put("OMP_NUM_THREADS", "6");
+        sanitizeEnvironment(builder.environment());
         Process process;
         try {
             process = builder.start();
@@ -204,6 +365,9 @@ final class PythonEngine {
                     } else if (task.workerProgress(line) || (pip && pipProgress(task, line))) {
                         continue;
                     } else if (!line.isBlank()) {
+                        if (output != null) {
+                            output.add(line);
+                        }
                         if (recent.size() == 8) {
                             recent.removeFirst();
                         }

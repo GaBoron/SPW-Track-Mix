@@ -86,6 +86,7 @@ final class PcmChecks {
         amllNavigationChecks();
         queueChecks();
         progressChecks();
+        PythonEngineChecks.run();
         System.out.println("Mixer, FLAC export, loudness, cached PCM, FFT resets, queued separation, and operation progress verified.");
     }
 
